@@ -108,7 +108,10 @@ export default function App() {
       setReadyLabel(`ready · ${(await api.server()).product}`)
     } catch {}
     setStatus(readyLabel())
-    refreshRoot()
+    await refreshRoot()
+    // Open on the workspace's README, unless something was clicked already.
+    const readme = tree().find((n) => !n.dir && n.name.toLowerCase() === "readme.md")
+    if (readme && !selected()) openFile(readme)
     // Poll so the browser always reflects what the TUI writes, activity or not.
     const iv = window.setInterval(refreshRoot, 2000)
     onCleanup(() => clearInterval(iv))

@@ -166,6 +166,7 @@ fn ensure_studio(studio: &Path) {
                 "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"permission\": {\n    \"external_directory\": {\n      \"*\": \"deny\"\n    },\n    \"webfetch\": \"allow\",\n    \"websearch\": \"allow\"\n  }\n}\n",
             );
         }
+        seed_welcome(studio);
         return;
     };
     let _ = fs::create_dir_all(studio.join("courses"));
@@ -186,6 +187,22 @@ fn ensure_studio(studio: &Path) {
     if !readme.exists() {
         let _ = fs::copy(tpl.join("courses-README.md"), &readme);
     }
+}
+
+// The page mini opens on. Written once per workspace: the marker, not the
+// file, remembers that, so a README someone deleted stays deleted and one they
+// wrote themselves is never touched.
+fn seed_welcome(studio: &Path) {
+    let marker = studio.join(".downes/welcome-seeded");
+    if marker.exists() {
+        return;
+    }
+    let readme = studio.join("README.md");
+    if !readme.exists() && fs::write(&readme, include_str!("../welcome/README.md")).is_err() {
+        return;
+    }
+    let _ = fs::create_dir_all(studio.join(".downes"));
+    let _ = fs::write(&marker, "");
 }
 
 struct AppState {
@@ -1723,5 +1740,25 @@ mod tests {
             .starts_with(&format!("<!doctype html><HEAD lang=x>{ARTIFACT_BRIDGE}<script>a")));
         assert!(with_bridge("<html><body><header>h</header>").starts_with(&format!("<html>{ARTIFACT_BRIDGE}")));
         assert!(with_bridge("<p>x").starts_with(ARTIFACT_BRIDGE));
+    }
+
+    #[test]
+    fn welcome_page_is_written_once_and_never_over_yours() {
+        let d = std::env::temp_dir().join(format!("downes-welcome-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for w in ["new", "own"] {
+            fs::create_dir_all(d.join(w)).unwrap();
+        }
+        let page = d.join("new/README.md");
+        seed_welcome(&d.join("new"));
+        assert!(fs::read_to_string(&page).unwrap().contains("Welcome to SAGE.IS mini"));
+        fs::remove_file(&page).unwrap();
+        seed_welcome(&d.join("new"));
+        assert!(!page.exists(), "a deleted page came back");
+
+        fs::write(d.join("own/README.md"), "mine").unwrap();
+        seed_welcome(&d.join("own"));
+        assert_eq!(fs::read_to_string(d.join("own/README.md")).unwrap(), "mine");
+        let _ = fs::remove_dir_all(&d);
     }
 }
