@@ -1,0 +1,6 @@
+#!/bin/sh
+# Runs mini's 3D tools with the engine's own JavaScript runtime: no Node, no npm.
+# mini sets MINI_ENGINE when it starts the agent.
+here=$(cd "$(dirname "$0")/.." && pwd) || exit 1
+if [ -z "$MINI_ENGINE" ]; then echo "mini3d runs inside SAGE.IS mini. MINI_ENGINE is not set." >&2; exit 1; fi
+BUN_BE_BUN=1 NODE_PATH="$here/vendor" exec "$MINI_ENGINE" --no-install "$here/scripts/mini3d.mjs" "$@"

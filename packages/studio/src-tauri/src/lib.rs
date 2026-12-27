@@ -1,6 +1,8 @@
 // Downes studio — Tauri shell. Spawns opencode `serve` as a loopback sidecar
 // scoped to the studio directory, injects credentials into the webview, and
 // exposes studio-fenced file commands for the file manager + artifact viewer.
+mod model3d;
+
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -167,6 +169,9 @@ fn ensure_studio(studio: &Path) {
             );
         }
         seed_welcome(studio);
+        if let Err(e) = model3d::seed(studio) {
+            eprintln!("downes: could not write the 3D skill: {e}");
+        }
         return;
     };
     let _ = fs::create_dir_all(studio.join("courses"));
@@ -802,6 +807,8 @@ fn spawn_sidecar(studio: &Path, port: u16, password: &str) -> Option<Child> {
     // fallback below is fenced too — an unfenced dev path is how a fence stops
     // being tested.
     let fence = sandbox_prefix(studio, port);
+    // What `mini3d` runs on: the compiled engine, or bun in a source checkout.
+    let mut runtime = PathBuf::from(&bin);
     let mut cmd = if !bin.is_empty() {
         let mut c = match &fence {
             Some((sbx, args)) => {
@@ -834,7 +841,8 @@ fn spawn_sidecar(studio: &Path, port: u16, password: &str) -> Option<Child> {
             return None;
         }
         let bun = find_bun()?;
-        let mut c = Command::new(bun);
+        let mut c = Command::new(&bun);
+        runtime = bun;
         c.args([
             "run",
             "src/index.ts",
@@ -883,7 +891,8 @@ fn spawn_sidecar(studio: &Path, port: u16, password: &str) -> Option<Child> {
         // launcher/downes.sh carries the same pair.
         const PINS: &str =
             r#"{"model":"opencode/nemotron-3.5-lightning-free","small_model":"opencode/big-pickle","provider":{"opencode":{"options":{"apiKey":"public"}}}}"#;
-        cmd.env("OPENCODE_CONFIG_CONTENT", merge_local_config(studio, PINS));
+        let config = model3d::enable(&mut cmd, studio, &runtime, merge_local_config(studio, PINS));
+        cmd.env("OPENCODE_CONFIG_CONTENT", config);
     }
 
     // Give the child real stdio. A bundle launched from Finder/Dock inherits

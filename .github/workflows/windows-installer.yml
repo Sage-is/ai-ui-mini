@@ -90,6 +90,33 @@ jobs:
           if (-not $up) { throw 'the engine never started' }
           if (-not (Test-Path (Join-Path $env:DOWNES_STUDIO 'README.md'))) { throw 'no welcome page' }
 
+          # The 3D tools must work with nothing but what mini installed.
+          $skill = Join-Path $env:DOWNES_STUDIO '.downes/skills/openjscad-modeling'
+          $licence = Get-ChildItem $app.DirectoryName -Recurse -Filter LICENSE-opencode.txt
+          if (-not $licence) { throw 'the opencode licence did not ship' }
+          $model = Join-Path $env:DOWNES_STUDIO 'my model'
+          New-Item -ItemType Directory -Force $model | Out-Null
+          Set-Content (Join-Path $model 'model.js') @'
+          const { cuboid, cylinder } = require('@jscad/modeling').primitives
+          const main = ({ height = 20 } = {}) => [cuboid({ size: [20, 20, 4] }), cylinder({ radius: 5, height })]
+          module.exports = { main, getParameterDefinitions: () => [{ name: 'height', type: 'float', initial: 20, min: 10, max: 40 }] }
+          '@
+          $path = $env:PATH
+          $env:MINI_ENGINE = (Get-ChildItem $app.DirectoryName -Recurse -Filter opencode.exe | Select-Object -First 1).FullName
+          $env:PATH = "$env:SystemRoot\System32;$(Join-Path $skill 'bin')"
+          if (Get-Command node, npm, bun -ErrorAction SilentlyContinue) { throw 'this check must run without Node' }
+          Push-Location $model
+          foreach ($c in @(@('draw', 'model.js', 'check.png'), @('export', 'model.js', 'exports/m', 'height=30'), @('sweep', 'model.js'), @('page', 'model.js', 'index.html', 'My model'))) {
+            mini3d @c
+            if ($LASTEXITCODE -ne 0) { throw "mini3d $($c[0]) failed" }
+          }
+          foreach ($f in 'check.png', 'exports/m.stl', 'exports/m.3mf', 'exports/m.obj', 'index.html') {
+            if (-not (Test-Path $f)) { throw "mini3d did not write $f" }
+          }
+          Pop-Location
+          $env:PATH = $path
+          Remove-Item Env:MINI_ENGINE
+
           # The terminal pane is a second engine process, started by the window.
           Start-Sleep 15
           $n = @(Get-Process opencode -ErrorAction SilentlyContinue).Count
