@@ -994,6 +994,116 @@ fn read_file(state: State<AppState>, rel: String) -> Result<String, String> {
     fs::read_to_string(&canon).map_err(|e| e.to_string())
 }
 
+// ---- the artifact viewer ---------------------------------------------------
+//
+// HTML artifacts load from artifact://localhost/<studio path>, not from srcdoc.
+// A srcdoc frame has no base URL, so a page's own lib/three.js never resolved,
+// and it inherits the shell's CSP, where the hash Tauri adds for index.html
+// switches 'unsafe-inline' off and blocks every inline script in the page.
+//
+// The frame keeps sandbox="allow-scripts": its origin is opaque, so it cannot
+// reach the shell, the IPC or the engine. This policy leaves it no network.
+const ARTIFACT_CSP: &str = "default-src artifact: http://artifact.localhost data: blob: 'unsafe-inline' 'unsafe-eval'; frame-src 'none'; object-src 'none'; form-action 'none'";
+
+// Runs before the page's scripts. The History API throws on an opaque origin,
+// so a deck syncing its slide URL would die; and links go to the default
+// browser by postMessage, the frame's only channel out.
+const ARTIFACT_BRIDGE: &str = "<script>try{history.replaceState=function(){};history.pushState=function(){};}catch(e){}document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a');if(a&&a.href&&/^https?:/i.test(a.href)){e.preventDefault();parent.postMessage({__downes_open:a.href},'*');}},true);</script>";
+
+// Content type, and whether page scripts may read the bytes with fetch(). Notes
+// and data files may be shown but not read, so a downloaded page cannot collect
+// the rest of the studio and send it out through a link.
+fn artifact_type(path: &Path) -> (&'static str, bool) {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => ("text/html; charset=utf-8", false),
+        "js" | "mjs" => ("text/javascript; charset=utf-8", true),
+        "css" => ("text/css; charset=utf-8", true),
+        "wasm" => ("application/wasm", true),
+        "svg" => ("image/svg+xml", true),
+        "png" => ("image/png", true),
+        "jpg" | "jpeg" => ("image/jpeg", true),
+        "gif" => ("image/gif", true),
+        "webp" => ("image/webp", true),
+        "woff" => ("font/woff", true),
+        "woff2" => ("font/woff2", true),
+        "glb" => ("model/gltf-binary", true),
+        "gltf" => ("model/gltf+json", true),
+        "stl" => ("model/stl", true),
+        "obj" => ("model/obj", true),
+        "3mf" => ("model/3mf", true),
+        "mp3" => ("audio/mpeg", true),
+        "mp4" => ("video/mp4", true),
+        _ => ("application/octet-stream", false),
+    }
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+// The file behind an artifact URL path, or None. Checked after canonicalizing,
+// so neither `..` nor a symlink reaches outside the studio or into a hidden
+// folder: .downes holds the engine's credentials and database.
+fn artifact_file(studio: &Path, url_path: &str) -> Option<PathBuf> {
+    let root = studio.canonicalize().ok()?;
+    let rel = percent_decode(url_path)?;
+    let canon = root.join(rel.trim_start_matches('/')).canonicalize().ok()?;
+    let inside = canon.strip_prefix(&root).ok()?;
+    let hidden = inside.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+    (!hidden && canon.is_file()).then_some(canon)
+}
+
+fn with_bridge(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    // `<head` must end there: `<header>` is a different element.
+    let at = ["<head", "<html"].iter().find_map(|tag| {
+        lower.match_indices(tag).find_map(|(i, _)| {
+            let rest = &lower[i + tag.len()..];
+            let ends = rest.starts_with('>') || rest.starts_with(|c: char| c.is_ascii_whitespace());
+            ends.then(|| rest.find('>').map(|j| i + tag.len() + j + 1)).flatten()
+        })
+    });
+    let at = at.unwrap_or(0);
+    format!("{}{}{}", &html[..at], ARTIFACT_BRIDGE, &html[at..])
+}
+
+fn serve_artifact(studio: &Path, url_path: &str) -> tauri::http::Response<Vec<u8>> {
+    let found = artifact_file(studio, url_path).and_then(|p| fs::read(&p).ok().map(|b| (p, b)));
+    let Some((path, bytes)) = found else {
+        return tauri::http::Response::builder().status(404).body(Vec::new()).unwrap();
+    };
+    let (mime, readable) = artifact_type(&path);
+    let body = if mime.starts_with("text/html") {
+        with_bridge(&String::from_utf8_lossy(&bytes)).into_bytes()
+    } else {
+        bytes
+    };
+    let mut res = tauri::http::Response::builder()
+        .header("Content-Type", mime)
+        .header("Content-Security-Policy", ARTIFACT_CSP)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cache-Control", "no-store");
+    if readable {
+        // The frame's origin is opaque, so modules and model loaders need this.
+        res = res.header("Access-Control-Allow-Origin", "*");
+    }
+    res.body(body).unwrap()
+}
+
 // ---- importing files dropped onto the sidebar ------------------------------
 //
 // The webview hands us absolute OS paths from the drop. Copying them in is the
@@ -1267,7 +1377,11 @@ pub fn run() {
         product: product_label(),
     };
 
+    let artifacts = studio.clone();
     tauri::Builder::default()
+        .register_uri_scheme_protocol("artifact", move |_ctx, req| {
+            serve_artifact(&artifacts, req.uri().path())
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .manage(AppState {
@@ -1572,5 +1686,42 @@ mod tests {
         let h = home();
         assert!(!h.as_os_str().is_empty(), "no home directory in the environment");
         assert!(h.is_absolute(), "home is not absolute: {}", h.display());
+    }
+
+    #[test]
+    fn viewer_serves_the_studio_and_nothing_hidden() {
+        let d = std::env::temp_dir().join(format!("downes-artifact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("s/page/lib")).unwrap();
+        fs::create_dir_all(d.join("s/.downes")).unwrap();
+        fs::write(d.join("s/page/lib/a b.js"), "1").unwrap();
+        fs::write(d.join("s/notes.md"), "private").unwrap();
+        fs::write(d.join("s/.downes/auth.json"), "key").unwrap();
+        fs::write(d.join("outside.js"), "x").unwrap();
+        let root = d.join("s");
+        let status = |p: &str| serve_artifact(&root, p).status().as_u16();
+        assert_eq!(status("/page/lib/a%20b.js"), 200);
+        assert_eq!(status("/page/../notes.md"), 200);
+        for p in ["/.downes/auth.json", "/page/../.downes/auth.json", "/%2edownes/auth.json",
+                  "/../outside.js", "/%2e%2e/outside.js", "/page", "/missing.js", "/%zz"] {
+            assert_eq!(status(p), 404, "{p}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("s/.downes/auth.json"), d.join("s/page/link.js")).unwrap();
+            assert_eq!(status("/page/link.js"), 404);
+        }
+        let cors = |p: &str| serve_artifact(&root, p).headers().contains_key("access-control-allow-origin");
+        assert!(cors("/page/lib/a%20b.js"));
+        assert!(!cors("/notes.md"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bridge_goes_in_before_the_page_scripts() {
+        assert!(with_bridge("<!doctype html><HEAD lang=x><script>a</script>")
+            .starts_with(&format!("<!doctype html><HEAD lang=x>{ARTIFACT_BRIDGE}<script>a")));
+        assert!(with_bridge("<html><body><header>h</header>").starts_with(&format!("<html>{ARTIFACT_BRIDGE}")));
+        assert!(with_bridge("<p>x").starts_with(ARTIFACT_BRIDGE));
     }
 }

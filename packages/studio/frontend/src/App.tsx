@@ -2,7 +2,7 @@ import { createSignal, onMount, onCleanup, For, Show, Switch, Match } from "soli
 import { invoke } from "@tauri-apps/api/core"
 import { getCurrentWebview } from "@tauri-apps/api/webview"
 import * as api from "./api"
-import { md, slides, isDeck, isHtml, htmlDoc, inlineAssets, plain } from "./render"
+import { md, slides, isDeck, isHtml, artifactUrl, plain } from "./render"
 import Terminal from "./Terminal"
 import ThemeToggle from "./ThemeToggle"
 
@@ -179,16 +179,14 @@ export default function App() {
     } catch {}
   }
 
+  const [opened, setOpened] = createSignal(0)
   const openFile = async (n: Node) => {
+    setOpened(Date.now())
     setSelected(n.path)
     try {
-      const read = (rel: string) => invoke<string>("read_file", { rel })
-      const text = await read(n.path)
-      const shown = isHtml(n.path) ? await inlineAssets(text, n.path, read) : text
-      // Inlining takes a moment; another file may have been opened meanwhile.
-      if (selected() === n.path) setContent(shown)
+      setContent(await invoke<string>("read_file", { rel: n.path }))
     } catch {
-      if (selected() === n.path) setContent("*Could not read file.*")
+      setContent("*Could not read file.*")
     }
   }
 
@@ -367,7 +365,7 @@ export default function App() {
             <Match when={selected() && isHtml(selected()!)}>
               {/* Sandboxed, no same-origin: the artifact can run its own inline
                   scripts/styles but cannot reach the shell or the sidecar. */}
-              <iframe class="htmlframe" title="HTML artifact" sandbox="allow-scripts" srcdoc={htmlDoc(content())} />
+              <iframe class="htmlframe" title="HTML artifact" sandbox="allow-scripts" src={artifactUrl(selected()!, opened())} />
             </Match>
             <Match when={selected() && isDeck(selected()!, content())}>
               <div class="deck">
@@ -386,7 +384,7 @@ export default function App() {
         <Show when={fs() && showingHtml()}>
           <div class="fs-overlay">
             <button class="fs-close" title="Exit fullscreen (Esc)" onClick={() => setFs(false)}>✕</button>
-            <iframe class="fs-frame" title="HTML artifact" sandbox="allow-scripts" srcdoc={htmlDoc(content())} />
+            <iframe class="fs-frame" title="HTML artifact" sandbox="allow-scripts" src={artifactUrl(selected()!, opened())} />
           </div>
         </Show>
       </div>
