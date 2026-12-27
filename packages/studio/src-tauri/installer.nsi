@@ -251,7 +251,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; Installer pages, must be ordered as they appear
 ; 1. Welcome Page
 !define MUI_WELCOMEPAGE_TITLE "${PRODUCTNAME}"
-!define MUI_WELCOMEPAGE_TEXT "A private AI workspace that runs on this machine.$\r$\n$\r$\nSetup installs ${PRODUCTNAME} and its engine for your account only. No administrator rights are needed and nothing is sent anywhere.$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "An AI workspace that works with any model you choose, local or online.$\r$\n$\r$\nWith a local model, your chats stay on this computer. With an online model, your chats and the files it reads go to that service.$\r$\n$\r$\nSetup installs ${PRODUCTNAME} for your account only. No administrator rights are needed.$\r$\n$\r$\nClick Next to continue."
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_WELCOME
 

@@ -49,8 +49,10 @@ is wrong. You do not need special words.
 
 - **Free models have limits.** If you see "Free usage limit reached", wait a
   while, switch model, or connect an account.
-- **Your messages go to the model's provider.** Free models may learn from
-  them. Keep private things out.
+- **You choose the model, local or online.** With a local one, such as Ollama or
+  LM Studio, your chats stay on this computer. With an online one, your chats
+  and the files it reads go to that service. Free models may learn from them,
+  so keep private things out.
 - **It can be wrong and sound sure.** Check facts, sums and anything you plan
   to print, post or hand in.
 - **It works in this folder.** On a Mac, a sandbox also stops it writing
