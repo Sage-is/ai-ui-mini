@@ -2,7 +2,7 @@ import { createSignal, onMount, onCleanup, For, Show, Switch, Match } from "soli
 import { invoke } from "@tauri-apps/api/core"
 import { getCurrentWebview } from "@tauri-apps/api/webview"
 import * as api from "./api"
-import { md, slides, isDeck, isHtml, htmlDoc, plain } from "./render"
+import { md, slides, isDeck, isHtml, htmlDoc, inlineAssets, plain } from "./render"
 import Terminal from "./Terminal"
 import ThemeToggle from "./ThemeToggle"
 
@@ -182,9 +182,13 @@ export default function App() {
   const openFile = async (n: Node) => {
     setSelected(n.path)
     try {
-      setContent(await invoke<string>("read_file", { rel: n.path }))
+      const read = (rel: string) => invoke<string>("read_file", { rel })
+      const text = await read(n.path)
+      const shown = isHtml(n.path) ? await inlineAssets(text, n.path, read) : text
+      // Inlining takes a moment; another file may have been opened meanwhile.
+      if (selected() === n.path) setContent(shown)
     } catch {
-      setContent("*Could not read file.*")
+      if (selected() === n.path) setContent("*Could not read file.*")
     }
   }
 

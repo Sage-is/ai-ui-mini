@@ -68,3 +68,59 @@ export function htmlDoc(src: string): string {
   if (/<html[^>]*>/i.test(src)) return src.replace(/<html[^>]*>/i, (m) => m + BRIDGE)
   return BRIDGE + src
 }
+
+// Resolve a relative asset against its HTML file, as a studio path. Undefined
+// for anything the viewer must not load. Hidden folders are refused: they hold
+// the engine's credentials, and a page that pulled one in could read it and
+// send it out through a link. Only scripts and styles, never data files.
+export function assetPath(page: string, src: string): string | undefined {
+  if (!src || /^([a-z][a-z0-9+.-]*:|\/|#)/i.test(src)) return
+  const parts = page.split("/").slice(0, -1)
+  for (const raw of src.split(/[?#]/)[0].split("/")) {
+    const part = decodeURIComponent(raw)
+    if (part === "" || part === ".") continue
+    if (part === "..") {
+      if (!parts.length) return
+      parts.pop()
+      continue
+    }
+    if (part.startsWith(".") || /[\\/]/.test(part)) return
+    parts.push(part)
+  }
+  const path = parts.join("/")
+  return /\.(m?js|css)$/i.test(path) ? path : undefined
+}
+
+// The frame is a srcdoc with an opaque origin, so a page's own lib/three.js has
+// nothing to resolve against and never loads. Carry local scripts and styles in
+// with the page. Scripts become data: URLs, which keep defer and module order
+// and need no escaping. A file that cannot be read is left as it was.
+export async function inlineAssets(html: string, page: string, read: (rel: string) => Promise<string>) {
+  const doc = new DOMParser().parseFromString(html, "text/html")
+  const load = (src: string | null) => {
+    try {
+      const path = assetPath(page, src ?? "")
+      return path ? read(path).catch(() => undefined) : Promise.resolve(undefined)
+    } catch {
+      return Promise.resolve(undefined) // malformed %-escape
+    }
+  }
+  const scripts = [...doc.querySelectorAll("script[src]")].map(async (el) => {
+    const text = await load(el.getAttribute("src"))
+    if (text === undefined) return
+    el.removeAttribute("integrity")
+    el.removeAttribute("crossorigin")
+    el.setAttribute("src", "data:text/javascript;charset=utf-8," + encodeURIComponent(text))
+  })
+  const styles = [...doc.querySelectorAll('link[rel~="stylesheet"][href]')].map(async (el) => {
+    const text = await load(el.getAttribute("href"))
+    if (text === undefined) return
+    const style = doc.createElement("style")
+    const media = el.getAttribute("media")
+    if (media) style.setAttribute("media", media)
+    style.textContent = text.replace(/<\/style/gi, "<\\/style")
+    el.replaceWith(style)
+  })
+  await Promise.all([...scripts, ...styles])
+  return "<!doctype html>\n" + doc.documentElement.outerHTML
+}
