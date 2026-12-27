@@ -42,7 +42,7 @@ Key files:
 
 ```bash
 bun install                              # in the fork root (ai-ui-mini)
-bun run --cwd packages/opencode build    # compile the TUI binary (once)
+bun run --cwd packages/cli build    # compile the TUI binary (once)
 cd packages/studio && bunx tauri dev
 ```
 
@@ -58,13 +58,13 @@ build tools, and the WebView2 runtime.
 # stamps the version 0.0.0-<branch>-<timestamp>, which fails provider gates
 # asking for a minimum opencode version, and names the database after the
 # current git branch, so a Windows install disagrees with a macOS one.
-OPENCODE_CHANNEL=downes/v1 \
+OPENCODE_CHANNEL=downes-v1 \
 OPENCODE_VERSION=$(bun packages/studio/scripts/engine-version.ts) \
-  bun packages/opencode/script/build.ts --single
+  bun packages/cli/script/build.ts --single
 cd packages/studio && bunx tauri build --config src-tauri/tauri.mini.conf.json
 ```
 
-In PowerShell, set them first instead: `$env:OPENCODE_CHANNEL = "downes/v1"`
+In PowerShell, set them first instead: `$env:OPENCODE_CHANNEL = "downes-v1"`
 and `$env:OPENCODE_VERSION = (bun packages/studio/scripts/engine-version.ts)`.
 
 Windows ships **mini**, so pass the mini config — the staged product marker
@@ -124,7 +124,7 @@ The installer lands in `src-tauri/target/release/bundle/nsis/`.
 
 Running the TUI from source via `bun run src/index.ts` keeps bun's runtime
 hot (~34% idle CPU + a busy sidecar). Running the compiled binary
-(`dist/opencode-darwin-<arch>/bin/opencode`) drops idle to ~15% and quiets
+(`dist/cli-darwin-<arch>/bin/opencode`) drops idle to ~15% and quiets
 the sidecar. Rust prefers the binary and falls back to source; the launcher
 does the same. The binary is a gitignored build artifact.
 

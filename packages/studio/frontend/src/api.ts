@@ -35,7 +35,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
 
 export async function health(): Promise<boolean> {
   try {
-    await api("/api/health")
+    await api("/api/info")
     return true
   } catch {
     return false
@@ -60,7 +60,7 @@ export async function createSession(agent = "downes") {
 export async function sendPrompt(sessionID: string, prompt: string) {
   return api(`/api/session/${sessionID}/prompt`, {
     method: "POST",
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify({ text: prompt }),
   })
 }
 
@@ -74,10 +74,14 @@ export async function createPty(resume = false): Promise<{ id: string; cmd: stri
   const s = await server()
   // Prefer the compiled binary (idles near 0% CPU); fall back to source.
   // `resume` continues the prior session when relaunching after a quit.
-  const cont = resume ? ["--continue"] : []
+  // --server: the v2 TUI is always a client. Left alone it starts a shared
+  // background server that outlives the window, and --standalone starts one on
+  // a random port the sandbox refuses. Attach it to the engine we already run,
+  // on the one loopback port launcher/downes.sb allows.
+  const cont = ["--server", s.url, ...(resume ? ["--continue"] : [])]
   const spawn = s.bin
     ? { command: s.bin, args: [...cont, s.studio] }
-    : { command: "bun", args: ["run", "--conditions=browser", "--cwd", s.fork, "src/index.ts", ...cont, s.studio] }
+    : { command: "bun", args: ["run", "--cwd", s.fork, "src/index.ts", ...cont, s.studio] }
   // Returned so a pane that keeps dying can name what it tried to run. A
   // respawn loop that cannot say the command is a loop nobody can debug.
   const cmd = [spawn.command, ...spawn.args].join(" ")
@@ -93,7 +97,7 @@ export async function createPty(resume = false): Promise<{ id: string; cmd: stri
         // one -- inherited from whatever shell launched the app -- is what made
         // the pane stat a path outside the studio and die on the sandbox.
         // opentui reads COLORTERM for truecolor; TERM is set by the pty core.
-        env: { COLORTERM: "truecolor", PWD: s.studio },
+        env: { COLORTERM: "truecolor", PWD: s.studio, OPENCODE_PASSWORD: s.password },
       }),
     },
   )

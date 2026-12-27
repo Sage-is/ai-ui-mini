@@ -20,15 +20,15 @@ const forkDir = path.resolve(studioDir, "../..")
 const payloadDir = path.join(studioDir, "src-tauri", "payload")
 
 // Mirrors engine_target()/engine_exe() in src-tauri/src/lib.rs, which in turn
-// mirror the directory names packages/opencode/script/build.ts emits. This
+// mirror the directory names packages/cli/script/build.ts emits. This
 // stages the HOST engine; a cross-compiled bundle needs the engine built for
 // the target it is bundled for.
 const os = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "darwin" : process.platform
 const arch = process.arch === "arm64" ? "arm64" : "x64"
 const exe = process.platform === "win32" ? "opencode.exe" : "opencode"
-const target = `opencode-${os}-${arch}`
+const target = `cli-${os}-${arch}`
 
-const source = path.join(forkDir, "packages", "opencode", "dist", target, "bin", exe)
+const source = path.join(forkDir, "packages", "cli", "dist", target, "bin", exe)
 const destination = path.join(payloadDir, "bin", exe)
 
 const stat = await fs.stat(source).catch(() => undefined)
@@ -38,7 +38,7 @@ if (!stat?.isFile()) {
       `stage-payload: no compiled engine at ${source}`,
       ``,
       `Build it first, from the fork root:`,
-      `  bun packages/opencode/script/build.ts --single`,
+      `  bun packages/cli/script/build.ts --single`,
     ].join("\n"),
   )
   process.exit(1)
@@ -47,22 +47,23 @@ if (!stat?.isFile()) {
 // Refuse an engine that is not the one this build claims to ship. The copy
 // above takes whatever sits in dist/, and dist/ is not rebuilt by a shell-only
 // change: a Windows 0.1.13 installer went out carrying the engine built twelve
-// days earlier, still reporting 0.0.0-downes/v1-<timestamp>. package_macos.sh
+// days earlier, still reporting 0.0.0-downes-v1-<timestamp>. package_macos.sh
 // asserts the same thing in the Downes checkout; this is the Windows half.
 const expected = (await Bun.$`bun ${path.join(studioDir, "scripts", "engine-version.ts")}`.text()).trim()
-const reported = (await Bun.$`${source} --version`.text().catch(() => "")).trim()
+// v2 prints "opencode v2.6.7" where v1 printed the bare number.
+const reported = (await Bun.$`${source} --version`.text().catch(() => "")).trim().replace(/^opencode v/, "")
 if (reported !== expected) {
   console.error(
     [
       `stage-payload: the compiled engine reports ${reported || "nothing"}, expected ${expected}`,
       ``,
       `Rebuild it, from the fork root:`,
-      `  OPENCODE_CHANNEL=downes/v1 OPENCODE_VERSION=${expected} bun packages/opencode/script/build.ts --single`,
+      `  OPENCODE_CHANNEL=downes-v1 OPENCODE_VERSION=${expected} bun packages/cli/script/build.ts --single`,
       ``,
       `In PowerShell:`,
-      `  $env:OPENCODE_CHANNEL = "downes/v1"`,
+      `  $env:OPENCODE_CHANNEL = "downes-v1"`,
       `  $env:OPENCODE_VERSION = (bun packages/studio/scripts/engine-version.ts)`,
-      `  bun packages/opencode/script/build.ts --single`,
+      `  bun packages/cli/script/build.ts --single`,
     ].join("\n"),
   )
   process.exit(1)

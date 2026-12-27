@@ -43,7 +43,7 @@ A sandbox profile (`sandbox-exec`, macOS only) fences the process at launch, on 
 
 ```bash
 bun install
-bun run --cwd packages/opencode build
+bun run --cwd packages/cli build
 cd packages/studio && bunx tauri dev
 ```
 

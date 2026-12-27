@@ -23,7 +23,8 @@ struct ServerInfo {
 }
 
 // Platform/arch fragment matching the names `script/build.ts` emits:
-// opencode-darwin-arm64, opencode-linux-x64, opencode-windows-x64, …
+// cli-darwin-arm64, cli-linux-x64, cli-windows-x64, … (v2 renamed the folders;
+// the executable inside is still `opencode`).
 fn engine_target() -> String {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
@@ -31,7 +32,7 @@ fn engine_target() -> String {
         other => other,
     };
     let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-    format!("opencode-{os}-{arch}")
+    format!("cli-{os}-{arch}")
 }
 
 fn engine_exe() -> &'static str {
@@ -364,9 +365,9 @@ fn fork_opencode() -> PathBuf {
         .and_then(|e| e.parent().map(|d| d.to_path_buf()))
         .unwrap_or_default();
     for _ in 0..6 {
-        let cand = p.join("packages/opencode/src/index.ts");
+        let cand = p.join("packages/cli/src/index.ts");
         if cand.exists() {
-            return p.join("packages/opencode");
+            return p.join("packages/cli");
         }
         if !p.pop() {
             break;
@@ -650,7 +651,7 @@ fn sandbox_profile() -> Option<PathBuf> {
 // STUDIO and TMP must be PHYSICAL paths: the sandbox canonicalizes before
 // matching a subpath rule, so /var/folders/... or a symlinked studio never
 // matches and the allow is silently dead.
-fn sandbox_prefix(studio: &Path) -> Option<(PathBuf, Vec<String>)> {
+fn sandbox_prefix(studio: &Path, port: u16) -> Option<(PathBuf, Vec<String>)> {
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -671,6 +672,9 @@ fn sandbox_prefix(studio: &Path) -> Option<(PathBuf, Vec<String>)> {
             format!("TMP={}", tmp_phys.display()),
             "-D".into(),
             format!("HOMEDIR={}", home.display()),
+            // The one loopback port the terminal pane may reach: this engine.
+            "-D".into(),
+            format!("PORT={port}"),
             "-f".into(),
             profile.display().to_string(),
         ],
@@ -741,7 +745,7 @@ fn spawn_sidecar(studio: &Path, port: u16, password: &str) -> Option<Child> {
     // Layer 3. Built here rather than at each call site so the from-source
     // fallback below is fenced too — an unfenced dev path is how a fence stops
     // being tested.
-    let fence = sandbox_prefix(studio);
+    let fence = sandbox_prefix(studio, port);
     let mut cmd = if !bin.is_empty() {
         let mut c = match &fence {
             Some((sbx, args)) => {
@@ -777,7 +781,6 @@ fn spawn_sidecar(studio: &Path, port: u16, password: &str) -> Option<Child> {
         let mut c = Command::new(bun);
         c.args([
             "run",
-            "--conditions=browser",
             "src/index.ts",
             "serve",
             "--hostname",

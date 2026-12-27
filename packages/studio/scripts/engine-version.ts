@@ -20,6 +20,6 @@
 // in the Downes checkout; a Windows build exports it by hand (see
 // docs/porting-windows.md). Neither hardcodes the number.
 
-import pkg from "../../opencode/package.json"
+import pkg from "../../cli/package.json"
 
 console.log(pkg.version)
