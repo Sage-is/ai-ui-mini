@@ -110,6 +110,7 @@
     "packages/cli-rs/**",
     "packages/desktop/**",
     "packages/plugins/figma/skills/**",
+    "packages/studio/skills/openjscad-modeling/vendor/**",
     ".agent/**",
     ".agents/**",
     ".claude/**",
