@@ -1,54 +1,82 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
-  "name": "@opencode-ai/plugin",
-  "version": "1.18.18",
+  "name": "@opencode/plugin",
+  "version": "2.6.7",
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "typecheck": "tsgo --noEmit",
-    "build": "tsc"
+    "test": "bun test --only-failures",
+    "typecheck": "bun check --no-script",
+    "typecheck:tsc": "tsc --noEmit",
+    "build": "bun run script/sync-gui-types.ts && tsc -p tsconfig.build.json",
+    "pack": "bun run script/pack.ts"
   },
   "exports": {
-    ".": "./src/index.ts",
-    "./tool": "./src/tool.ts",
-    "./tui": "./src/tui.ts",
-    "./v2/effect": "./src/v2/effect/index.ts",
-    "./v2/effect/integration": "./src/v2/effect/integration.ts",
-    "./v2/effect/plugin": "./src/v2/effect/plugin.ts",
-    "./v2/promise": "./src/v2/promise/index.ts"
+    ".": "./src/promise/index.ts",
+    "./effect": "./src/effect/index.ts",
+    "./host": "./src/host.ts",
+    "./runtime": "./src/runtime.ts",
+    "./tui": "./src/tui/index.ts",
+    "./gui-experimental/tsconfig.json": "./gui-experimental/tsconfig.json",
+    "./gui-experimental/plugin.schema.json": "./gui-experimental/plugin.schema.json",
+    "./gui-experimental/opencode.d.ts": "./gui-experimental/opencode.d.ts",
+    "./gui-experimental/types/*": "./gui-experimental/types/*",
+    "./*": "./src/*.ts"
+  },
+  "imports": {
+    "#plugin-source": {
+      "bun": "./src/source.bun.ts",
+      "node": "./src/source.node.ts",
+      "default": "./src/source.node.ts"
+    }
   },
   "files": [
-    "dist"
+    "dist",
+    "gui-experimental"
   ],
   "dependencies": {
-    "@ai-sdk/provider": "3.0.8",
-    "@opencode-ai/sdk": "workspace:*",
-    "effect": "catalog:",
-    "zod": "catalog:"
+    "@ai-sdk/provider": "3.0.19",
+    "@opencode/ai": "workspace:*",
+    "@opencode/client": "workspace:*",
+    "@opencode/protocol": "workspace:*",
+    "@opencode/schema": "workspace:*",
+    "@opencode/util": "workspace:*",
+    "effect": "catalog:"
   },
   "peerDependencies": {
-    "@opentui/core": ">=0.4.5",
-    "@opentui/keymap": ">=0.4.5",
-    "@opentui/solid": ">=0.4.5"
+    "@opencode/theme": "workspace:*",
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
   },
   "peerDependenciesMeta": {
-    "@opentui/core": {
+    "@opencode/theme": {
       "optional": true
     },
-    "@opentui/keymap": {
+    "@opentui/core": {
       "optional": true
     },
     "@opentui/solid": {
       "optional": true
+    },
+    "solid-js": {
+      "optional": true
     }
   },
   "devDependencies": {
+    "@opencode/theme": "workspace:*",
     "@opentui/core": "catalog:",
-    "@opentui/keymap": "catalog:",
     "@opentui/solid": "catalog:",
-    "@tsconfig/node22": "catalog:",
+    "@tsconfig/bun": "catalog:",
+    "@types/bun": "catalog:",
     "@types/node": "catalog:",
+    "solid-js": "catalog:",
     "typescript": "catalog:",
-    "@typescript/native-preview": "catalog:"
+    "@typescript/native": "catalog:"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anomalyco/opencode.git",
+    "directory": "packages/plugin"
   }
 }

@@ -12,7 +12,6 @@
         "aarch64-linux"
         "x86_64-linux"
         "aarch64-darwin"
-        "x86_64-darwin"
       ];
       forEachSystem = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       rev = self.shortRev or self.dirtyShortRev or "dirty";
@@ -22,11 +21,15 @@
         default = pkgs.mkShell {
           packages = with pkgs; [
             bun
-            nodejs_20
+            nodejs
             pkg-config
             openssl
             git
           ];
+          # The native @parcel/watcher binding needs libstdc++ and libgcc_s.
+          shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          '';
         };
       });
 
@@ -43,7 +46,7 @@
               inherit node_modules;
             };
             opencode-desktop = final.callPackage ./nix/desktop.nix {
-              inherit opencode;
+              inherit opencode rev;
             };
           };
       };
@@ -60,10 +63,12 @@
           opencode = pkgs.callPackage ./nix/opencode.nix {
             inherit node_modules;
           };
-          opencode-desktop = pkgs.callPackage ./nix/desktop.nix {
-            inherit opencode;
+          desktop = pkgs.callPackage ./nix/desktop.nix {
+            inherit opencode rev;
           };
-          # Updater derivation with fakeHash - build fails and reveals correct hash
+          opencode-desktop = desktop;
+          # Updater derivation with fakeHash - build fails and reveals correct hash.
+          # Desktop FOD updaters live under desktop.passthru.updaters so packages.<system> stays flat.
           node_modules_updater = node_modules.override {
             hash = pkgs.lib.fakeHash;
           };

@@ -1,33 +1,31 @@
 import { describe, expect } from "bun:test"
 import { Cause, Deferred, Effect, Exit, Layer, Queue } from "effect"
-import { Config } from "@opencode-ai/core/config"
-import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
-import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { EventV2 } from "@opencode-ai/core/event"
-import { Location } from "@opencode-ai/core/location"
-import { Pty } from "@opencode-ai/core/pty"
-import type { PtyID } from "@opencode-ai/core/pty/schema"
-import { AbsolutePath } from "@opencode-ai/core/schema"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Bus } from "@opencode/core/bus"
+import { EnvironmentHost } from "@opencode/core/environment/host"
+import { Environment } from "@opencode/core/environment/index"
+import { Location } from "@opencode/core/location"
+import { Pty } from "@opencode/core/pty"
+import { AbsolutePath } from "@opencode/core/schema"
+import { ShellSelect } from "@opencode/core/shell/select"
+import { Workspace } from "@opencode/core/workspace"
 import { location } from "../fixture/location"
 import { testEffect } from "../lib/effect"
 
-type PtyEvent = { type: "created" | "exited" | "deleted"; id: PtyID }
+type PtyEvent = { type: "created" | "exited" | "deleted"; id: Pty.ID }
 
 const locationLayer = Layer.succeed(
   Location.Service,
   Location.Service.of(location({ directory: AbsolutePath.make("/tmp") })),
 )
-const configLayer = Layer.mock(Config.Service)({ entries: () => Effect.succeed([]) })
 const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Pty.node, EventV2.node]), [
-    [Config.node, configLayer],
-    [Location.node, locationLayer],
-  ]),
+  AppNodeBuilder.build(LayerNode.group([Pty.node, Bus.node]), [Location.node.replace(locationLayer)]),
 )
 const ptyTest = process.platform === "win32" ? it.live.skip : it.live
 
 const subscribePtyEvents = Effect.fn("PtySessionTest.subscribePtyEvents")(function* () {
-  const source = yield* EventV2.Service
+  const source = yield* Bus.Service
   const events = yield* Queue.unbounded<PtyEvent>()
   const unsubscribe = yield* source.listen((event) => {
     if (event.type === Pty.Event.Created.type)
@@ -50,7 +48,7 @@ const createPty = Effect.fn("PtySessionTest.createPty")(function* (command: stri
   )
 })
 
-const waitForEvents = (events: Queue.Queue<PtyEvent>, id: PtyID, count: number) =>
+const waitForEvents = (events: Queue.Queue<PtyEvent>, id: Pty.ID, count: number) =>
   Effect.gen(function* () {
     const picked: Array<PtyEvent["type"]> = []
     while (picked.length < count) {
@@ -65,7 +63,7 @@ const waitForEvents = (events: Queue.Queue<PtyEvent>, id: PtyID, count: number) 
     }),
   )
 
-const attachCollecting = Effect.fn("PtySessionTest.attachCollecting")(function* (id: PtyID, cursor?: number) {
+const attachCollecting = Effect.fn("PtySessionTest.attachCollecting")(function* (id: Pty.ID, cursor?: number) {
   const pty = yield* Pty.Service
   const output = yield* Queue.unbounded<string>()
   const ended = yield* Deferred.make<{ exitCode?: number }>()
@@ -94,7 +92,7 @@ describe("pty", () => {
   it.live("returns typed not found errors for missing sessions", () =>
     Effect.gen(function* () {
       const pty = yield* Pty.Service
-      const id = "pty_missing" as PtyID
+      const id = Pty.ID.make("pty_missing")
 
       for (const result of [
         yield* pty.get(id).pipe(Effect.asVoid, Effect.exit),
@@ -206,28 +204,17 @@ describe("pty", () => {
 
 const configuredShell = process.platform === "win32" ? undefined : Bun.which("bash")
 const configuredIt = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Pty.node, EventV2.node]), [
-    [
-      Config.node,
-      Layer.mock(Config.Service)({
-        entries: () =>
-          Effect.succeed(
-            configuredShell
-              ? [new Config.Document({ type: "document", info: new Config.Info({ shell: configuredShell }) })]
-              : [],
-          ),
-      }),
-    ],
-    [Location.node, locationLayer],
-  ]),
+  AppNodeBuilder.build(LayerNode.group([Pty.node, Bus.node, ShellSelect.node]), [Location.node.replace(locationLayer)]),
 )
 const configuredTest = process.platform === "win32" ? configuredIt.live.skip : configuredIt.live
 
 describe("pty create defaults", () => {
-  configuredTest("defaults command, login args, and cwd from config and location", () =>
+  configuredTest("defaults command, login args, and cwd from shell selection and location", () =>
     Effect.gen(function* () {
       if (!configuredShell) return
       const pty = yield* Pty.Service
+      const shell = yield* ShellSelect.Service
+      yield* shell.transform((editor) => editor.configure(configuredShell))
       const info = yield* Effect.acquireRelease(pty.create({ title: "configured" }), (created) =>
         pty.remove(created.id).pipe(Effect.ignore),
       )
@@ -236,5 +223,58 @@ describe("pty create defaults", () => {
       expect(info.cwd).toBe("/tmp")
       expect(info.title).toBe("configured")
     }),
+  )
+})
+
+const sandboxIt = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Pty.node, Bus.node]), [
+    Location.node.replace(locationLayer),
+    Environment.node.replace(
+      Layer.succeed(
+        Environment.Service,
+        Environment.workspace(Workspace.ID.make("wrk_pty_sandbox"), Environment.makeMemoryDriver()),
+      ),
+    ),
+  ]),
+)
+
+const unavailableHostIt = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Pty.node, Bus.node]), [
+    Location.node.replace(locationLayer),
+    EnvironmentHost.node.replace(EnvironmentHost.unavailableLayer),
+  ]),
+)
+
+describe("Pty.create environment confinement", () => {
+  sandboxIt.effect("rejects PTY creation on a non-local workspace sandbox Location", () =>
+    Effect.gen(function* () {
+      const pty = yield* Pty.Service
+      expect(yield* pty.create({}).pipe(Effect.flip)).toEqual(
+        new Pty.UnavailableError({ message: "PTY sessions are not available for this location" }),
+      )
+    }),
+  )
+
+  unavailableHostIt.effect(
+    "returns empty list, fails lookups with NotFoundError, and rejects PTY creation when EnvironmentHost is unavailable",
+    () =>
+      Effect.gen(function* () {
+        const pty = yield* Pty.Service
+        const id = Pty.ID.make("pty_unsupported")
+
+        expect(yield* pty.list()).toEqual([])
+        expect(yield* pty.get(id).pipe(Effect.flip)).toEqual(new Pty.NotFoundError({ ptyID: id }))
+        expect(yield* pty.update(id, { title: "nope" }).pipe(Effect.flip)).toEqual(new Pty.NotFoundError({ ptyID: id }))
+        expect(yield* pty.remove(id).pipe(Effect.flip)).toEqual(new Pty.NotFoundError({ ptyID: id }))
+        expect(yield* pty.write(id, "hi").pipe(Effect.flip)).toEqual(new Pty.NotFoundError({ ptyID: id }))
+        expect(yield* pty.attach(id, { onData: () => {}, onEnd: () => {} }).pipe(Effect.flip)).toEqual(
+          new Pty.NotFoundError({ ptyID: id }),
+        )
+
+        // A declared failure, not a defect, so the server can answer 503 instead of an undeclared 500.
+        expect(yield* pty.create({}).pipe(Effect.flip)).toEqual(
+          new Pty.UnavailableError({ message: "PTY sessions are not available in this runtime" }),
+        )
+      }),
   )
 })

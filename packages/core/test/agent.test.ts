@@ -1,30 +1,62 @@
+import path from "path"
 import { describe, expect } from "bun:test"
-import { Effect, Exit, Scope } from "effect"
-import { AgentV2 } from "@opencode-ai/core/agent"
-import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
-import { Location } from "@opencode-ai/core/location"
-import { AgentPlugin } from "@opencode-ai/core/plugin/agent"
-import { AbsolutePath } from "@opencode-ai/core/schema"
+import { Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
+import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
+import { Flag } from "@opencode/core/flag"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Location } from "@opencode/core/location"
+import { Permission } from "@opencode/core/permission"
+import { AgentPlugin } from "@opencode/core/plugin/agent"
+import { AbsolutePath } from "@opencode/core/schema"
+import { Global } from "@opencode/util/global"
 import { location } from "./fixture/location"
 import { testEffect } from "./lib/effect"
 import { agentHost, host } from "./plugin/host"
 
-const it = testEffect(AppNodeBuilder.build(AgentV2.node))
+const testLocation = location({ directory: AbsolutePath.make("/project") })
+const locationLayer = Layer.succeed(Location.Service, Location.Service.of(testLocation))
+const global = Global.make({ data: "/data", config: "/config", tmp: "/tmp/opencode" })
+const globalLayer = Layer.succeed(Global.Service, Global.Service.of(global))
 
-describe("AgentV2", () => {
+const it = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Agent.node, Bus.node, Location.node, Flag.node]), [
+    Global.node.replace(globalLayer),
+    Location.node.replace(locationLayer),
+    Flag.node.replace(Flag.testLayer()),
+  ]) as unknown as Layer.Layer<unknown, never>,
+)
+
+describe("Agent", () => {
+  it.effect("publishes an updated event after agent changes", () =>
+    Effect.gen(function* () {
+      const agent = yield* Agent.Service
+      const bus = yield* Bus.Service
+      const updated = yield* bus
+        .subscribe(Agent.Event.Updated)
+        .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
+      yield* Effect.yieldNow
+
+      yield* agent.transform((editor) => editor.update(Agent.ID.make("reviewer"), () => {}))
+
+      expect(yield* Fiber.join(updated)).toMatchObject([{ location: { directory: testLocation.directory } }])
+    }),
+  )
+
   it.effect("starts without agents", () =>
     Effect.gen(function* () {
-      const agent = yield* AgentV2.Service
+      const agent = yield* Agent.Service
 
-      expect(yield* agent.all()).toEqual([])
-      expect(yield* agent.get(AgentV2.ID.make("build"))).toBeUndefined()
+      expect(yield* agent.list()).toEqual([])
+      expect(yield* agent.get(Agent.ID.make("build"))).toBeUndefined()
     }),
   )
 
   it.effect("materializes replayable agent transforms", () =>
     Effect.gen(function* () {
-      const agent = yield* AgentV2.Service
-      const id = AgentV2.ID.make("reviewer")
+      const agent = yield* Agent.Service
+      const id = Agent.ID.make("reviewer")
       yield* agent.transform((editor) =>
         editor.update(id, (info) => {
           info.description = "Reviews code"
@@ -33,14 +65,34 @@ describe("AgentV2", () => {
       )
 
       expect(yield* agent.get(id)).toMatchObject({ id, description: "Reviews code", mode: "subagent" })
-      expect((yield* agent.all()).map((info) => info.id)).toEqual([id])
+      expect((yield* agent.list()).map((info) => info.id)).toEqual([id])
+    }),
+  )
+
+  it.effect("lists the selected default agent first", () =>
+    Effect.gen(function* () {
+      const agent = yield* Agent.Service
+      yield* agent.transform((editor) => {
+        editor.update(Agent.ID.make("build"), (info) => {
+          info.mode = "primary"
+        })
+        editor.update(Agent.ID.make("reviewer"), (info) => {
+          info.mode = "primary"
+        })
+        editor.update(Agent.ID.make("explore"), (info) => {
+          info.mode = "subagent"
+        })
+        editor.default(Agent.ID.make("reviewer"))
+      })
+
+      expect((yield* agent.list()).map((info) => String(info.id))).toEqual(["reviewer", "build", "explore"])
     }),
   )
 
   it.effect("rebuilds state when a transform is replaced", () =>
     Effect.gen(function* () {
-      const agent = yield* AgentV2.Service
-      const id = AgentV2.ID.make("reviewer")
+      const agent = yield* Agent.Service
+      const id = Agent.ID.make("reviewer")
       let description = "Old description"
       let hidden = true
       yield* agent.transform((editor) =>
@@ -59,8 +111,8 @@ describe("AgentV2", () => {
 
   it.effect("removes a transform when its scope closes", () =>
     Effect.gen(function* () {
-      const agent = yield* AgentV2.Service
-      const id = AgentV2.ID.make("scoped")
+      const agent = yield* Agent.Service
+      const id = Agent.ID.make("scoped")
       const scope = yield* Scope.make()
       yield* agent.transform((editor) => editor.update(id, () => {})).pipe(Scope.provide(scope))
       expect(yield* agent.get(id)).toBeDefined()
@@ -70,62 +122,103 @@ describe("AgentV2", () => {
     }),
   )
 
-  it.effect("applies direct agent updates", () =>
-    Effect.gen(function* () {
-      const agent = yield* AgentV2.Service
-      const id = AgentV2.ID.make("build")
-
-      yield* agent.transform((editor) =>
-        editor.update(id, (info) => {
-          info.mode = "primary"
-          info.hidden = true
-        }),
-      )
-
-      expect(yield* agent.get(id)).toMatchObject({ id, mode: "primary", hidden: true })
-    }),
-  )
-
   it.effect("creates agents with runtime defaults and supports direct removal", () =>
     Effect.gen(function* () {
-      const agent = yield* AgentV2.Service
-      const id = AgentV2.ID.make("custom")
+      const agent = yield* Agent.Service
+      const id = Agent.ID.make("custom")
 
       yield* agent.transform((editor) => editor.update(id, () => {}))
-      expect(yield* agent.get(id)).toEqual(AgentV2.Info.empty(id))
+      const info = yield* agent.get(id)
+      expect(info?.mode).toBe("primary")
+      expect(info?.permissions.slice(0, Agent.Info.default(id).permissions.length)).toEqual(
+        Agent.Info.default(id).permissions,
+      )
+      expect(
+        Permission.evaluate("external_directory", path.join(global.data, "shell", "*", "*"), info?.permissions ?? [])
+          .effect,
+      ).toBe("allow")
+      expect(
+        Permission.evaluate("external_directory", path.join(global.data, "tool-output", "*"), info?.permissions ?? [])
+          .effect,
+      ).toBe("allow")
+      expect(
+        Permission.evaluate("external_directory", path.join(global.config, "*"), info?.permissions ?? []).effect,
+      ).toBe("allow")
+      expect(
+        Permission.evaluate("external_directory", path.join(global.tmp, "*"), info?.permissions ?? []).effect,
+      ).toBe("allow")
 
       yield* agent.transform((editor) => editor.remove(id))
       expect(yield* agent.get(id)).toBeUndefined()
     }),
   )
 
-  it.effect("does not ambiently opt built-in agents into bash", () =>
+  it.effect("allows external directories without opting built-in agents into bash", () =>
     Effect.gen(function* () {
-      const agent = yield* AgentV2.Service
+      const agent = yield* Agent.Service
       yield* AgentPlugin.Plugin.effect(
         host({
           agent: agentHost(agent),
         }),
-      ).pipe(
-        Effect.provideService(
-          Location.Service,
-          Location.Service.of(location({ directory: AbsolutePath.make("/project") })),
-        ),
       )
 
-      const agents = yield* agent.all()
+      const agents = yield* agent.list()
       expect(agents.map((item) => String(item.id)).sort()).toEqual([
         "build",
         "compaction",
         "explore",
         "general",
-        "plan",
         "summary",
         "title",
       ])
+      expect((yield* agent.get(Agent.defaultID))?.system).toBeUndefined()
+      const permissions = (yield* agent.get(Agent.defaultID))?.permissions ?? []
+      const compaction = yield* agent.get(Agent.ID.make("compaction"))
+      expect(compaction?.mode).toBe("primary")
+      expect(compaction?.hidden).toBe(true)
+      expect(compaction?.system).toBeUndefined()
+      expect(compaction?.model).toBeUndefined()
+      expect(compaction?.request).toEqual(Agent.Info.default(Agent.ID.make("compaction")).request)
+      expect(compaction?.permissions).toEqual(permissions.filter((rule) => rule.action !== "question"))
+      expect(
+        Permission.evaluate("external_directory", path.join(global.data, "shell", "*", "*"), permissions).effect,
+      ).toBe("allow")
+      expect(
+        Permission.evaluate("external_directory", path.join(global.data, "tool-output", "*"), permissions).effect,
+      ).toBe("allow")
+      expect(Permission.evaluate("external_directory", path.join(global.config, "*"), permissions).effect).toBe("allow")
+      expect(Permission.evaluate("external_directory", path.join(global.tmp, "*"), permissions).effect).toBe("allow")
+      expect(Permission.evaluate("external_directory", "/outside/*", permissions).effect).toBe("allow")
+      const explore = yield* agent.get(Agent.ID.make("explore"))
+      expect(Permission.evaluate("shell", "git log -5", explore?.permissions ?? []).effect).toBe("allow")
+      expect(Permission.evaluate("edit", "src/index.ts", explore?.permissions ?? []).effect).toBe("deny")
+      expect(Permission.evaluate("read", ".env", explore?.permissions ?? []).effect).toBe("ask")
+      expect(Permission.evaluate("read", ".env.local", explore?.permissions ?? []).effect).toBe("ask")
+      expect(Permission.evaluate("read", ".env.example", explore?.permissions ?? []).effect).toBe("allow")
+      expect(Permission.evaluate("read", "src/index.ts", explore?.permissions ?? []).effect).toBe("allow")
+      expect(Permission.evaluate("external_directory", "/outside/*", explore?.permissions ?? []).effect).toBe("allow")
       for (const item of agents) {
         expect(item.permissions.some((rule) => rule.action === "bash" && rule.effect !== "deny")).toBe(false)
       }
+    }),
+  )
+
+  it.effect("lets general start subagents but not explore", () =>
+    Effect.gen(function* () {
+      const agent = yield* Agent.Service
+      yield* AgentPlugin.Plugin.effect(
+        host({
+          agent: agentHost(agent),
+        }),
+      )
+
+      const general = yield* agent.get(Agent.ID.make("general"))
+      const explore = yield* agent.get(Agent.ID.make("explore"))
+      expect(general?.mode).toBe("subagent")
+      expect(explore?.mode).toBe("subagent")
+      expect(Permission.evaluate("subagent", "*", general?.permissions ?? []).effect).not.toBe("deny")
+      expect(Permission.evaluate("question", "*", general?.permissions ?? []).effect).toBe("deny")
+      expect(Permission.evaluate("subagent", "*", explore?.permissions ?? []).effect).toBe("deny")
     }),
   )
 })

@@ -1,132 +1,128 @@
-export * as AISDK from "./aisdk"
+export * as AISDK from "./aisdk.js"
 
-import { makeLocationNode } from "./effect/app-node"
-import type { LanguageModelV3 } from "@ai-sdk/provider"
-import { Cause, Context, Effect, Layer, Schema, Scope } from "effect"
-import { ModelV2 } from "./model"
-import { ProviderV2 } from "./provider"
-import { State } from "./state"
+import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { httpFetch } from "@opencode/util/effect/app-node-platform"
+import { APICallError } from "@ai-sdk/provider"
+import type {
+  JSONSchema7,
+  JSONValue,
+  LanguageModelV3,
+  LanguageModelV3CallOptions,
+  LanguageModelV3FinishReason,
+  LanguageModelV3FunctionTool,
+  LanguageModelV3Message,
+  LanguageModelV3Prompt,
+  LanguageModelV3StreamPart,
+  LanguageModelV3ToolChoice,
+  SharedV3ProviderOptions,
+} from "@ai-sdk/provider"
+import { Api } from "@opencode/ai"
+import {
+  FinishReason,
+  StreamEvent,
+  AIError,
+  HttpContext,
+  type LanguageModel,
+  Media,
+  NativeMetadata,
+  ToolResultValue,
+  type ContentPart,
+  type LLMRequest,
+  type ToolDefinition,
+  type ToolMessage,
+  type UsageInput,
+} from "@opencode/ai/effect"
+import { isRecord } from "@opencode/util/record"
+import { Cause, Context, Effect, Layer, Option, Schema, Scope, Struct } from "effect"
+import { FetchHttpClient } from "effect/http"
+import { AsyncLocalStorage } from "node:async_hooks"
+import type { ID, RuntimeInfo } from "./model.js"
+import { AISDKNative } from "./aisdk-native.js"
+import { AISDKProvider } from "./aisdk-provider.js"
+import { Provider } from "./provider.js"
+import { State } from "./state.js"
+import { stringify } from "./tool/runtime.js"
 
 type SDK = any
+type UserContent = Extract<LanguageModelV3Message, { role: "user" }>["content"]
+type AssistantContent = Extract<LanguageModelV3Message, { role: "assistant" }>["content"]
+type ToolResultContent = Extract<AssistantContent[number], { type: "tool-result" }>
+
+const decodeJsonRecord = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)))
 
 export interface SDKEvent {
-  readonly model: ModelV2.Info
+  readonly model: RuntimeInfo
   readonly package: string
-  readonly options: Record<string, any>
+  readonly options: Record<string, unknown>
   sdk?: SDK
 }
 
 export interface LanguageEvent {
-  readonly model: ModelV2.Info
+  readonly model: RuntimeInfo
   readonly sdk: SDK
-  readonly options: Record<string, any>
+  readonly options: Record<string, unknown>
   language?: LanguageModelV3
 }
 
-function wrapSSE(res: Response, ms: number, ctl: AbortController) {
-  if (typeof ms !== "number" || ms <= 0) return res
-  if (!res.body) return res
-  if (!res.headers.get("content-type")?.includes("text/event-stream")) return res
+/**
+ * The API key an AI SDK package gets for a provider that sends an identity's token instead. The package puts it
+ * wherever it sends its key (a header, a query parameter); the transport removes it there and sends the identity's
+ * bearer token from the model's headers.
+ */
+export const IDENTITY_KEY = "opencode-identity-bearer"
 
-  const reader = res.body.getReader()
-  const body = new ReadableStream<Uint8Array>({
-    async pull(ctrl) {
-      const part = await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
-        const id = setTimeout(() => {
-          const err = new Error("SSE read timed out")
-          ctl.abort(err)
-          void reader.cancel(err)
-          reject(err)
-        }, ms)
-
-        reader.read().then(
-          (part) => {
-            clearTimeout(id)
-            resolve(part)
-          },
-          (err) => {
-            clearTimeout(id)
-            reject(err)
-          },
-        )
-      })
-
-      if (part.done) {
-        ctrl.close()
-        return
-      }
-
-      ctrl.enqueue(part.value)
-    },
-    async cancel(reason) {
-      ctl.abort(reason)
-      await reader.cancel(reason)
-    },
-  })
-
-  return new Response(body, {
-    headers: new Headers(res.headers),
-    status: res.status,
-    statusText: res.statusText,
-  })
+// Removes the placeholder key from the request and sends the identity's `Authorization` header instead.
+function identityBearer(input: Parameters<typeof fetch>[0], init: RequestInit, authorization: string | undefined) {
+  const url = new URL(input instanceof Request ? input.url : String(input))
+  for (const [key, value] of Array.from(url.searchParams))
+    if (value.includes(IDENTITY_KEY)) url.searchParams.delete(key)
+  const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined))
+  for (const [key, value] of Array.from(headers)) if (value.includes(IDENTITY_KEY)) headers.delete(key)
+  if (authorization) headers.set("authorization", authorization)
+  return {
+    input: input instanceof Request ? new Request(url.toString(), input) : url.toString(),
+    init: { ...init, headers },
+  }
 }
 
-function prepareOptions(model: ModelV2.Info, pkg: string) {
-  const options: Record<string, any> = {
-    name: model.providerID,
-    ...(model.api.type === "aisdk" ? (model.api.settings ?? {}) : {}),
-    ...model.request.body,
+// The SDK keeps this `fetch`; each request goes out through the current call's, which applies its timeouts, TLS and
+// middleware. `outbound` sends what the SDK requests outside a call.
+function prepareOptions(model: RuntimeInfo, pkg: string, outbound: Api.Fetch, bearer?: () => string | undefined) {
+  const projected = mapBodyToProviderOptions(model, pkg)
+  const settings = model.settings ?? {}
+  const options: Record<string, unknown> = {
+    name: model.canonical ?? model.providerID,
+    ...Provider.nativeSettings(settings),
+    headers: model.headers,
+    body: projected.body,
   }
-  if (model.api.type === "aisdk" && model.api.url) options.baseURL = model.api.url
 
-  const customFetch = options.fetch
-  const chunkTimeout = options.chunkTimeout
-  delete options.chunkTimeout
-  options.fetch = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+  options.fetch = (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const opts = { ...(init ?? {}) }
-    const signals = [
-      opts.signal,
-      typeof chunkTimeout === "number" && chunkTimeout > 0 ? new AbortController() : undefined,
-      options.timeout !== undefined && options.timeout !== null && options.timeout !== false
-        ? AbortSignal.timeout(options.timeout)
-        : undefined,
-    ].filter((item): item is AbortSignal | AbortController => Boolean(item))
-    const chunkAbortCtl = signals.find((item): item is AbortController => item instanceof AbortController)
-    const abortSignals = signals.map((item) => (item instanceof AbortController ? item.signal : item))
-    if (abortSignals.length === 1) opts.signal = abortSignals[0]
-    if (abortSignals.length > 1) opts.signal = AbortSignal.any(abortSignals)
-
-    if (
-      (pkg === "@ai-sdk/openai" || pkg === "@ai-sdk/azure" || pkg === "@ai-sdk/amazon-bedrock/mantle") &&
-      opts.body &&
-      opts.method === "POST"
-    ) {
-      const body = JSON.parse(opts.body as string)
-      if (body.store !== true && Array.isArray(body.input)) {
-        for (const item of body.input) {
-          if ("id" in item) delete item.id
-        }
-        opts.body = JSON.stringify(body)
+    if (typeof opts.body === "string" && model.body !== undefined) {
+      const decoded = Option.getOrUndefined(decodeJsonRecord(opts.body))
+      if (decoded) {
+        opts.body = JSON.stringify(Provider.mergeOverlay(decoded, model.body))
       }
     }
-
-    const res = await (typeof customFetch === "function" ? customFetch : fetch)(input, {
-      ...opts,
-      timeout: false,
-    })
-    if (!chunkAbortCtl || typeof chunkTimeout !== "number") return res
-    return wrapSSE(res, chunkTimeout, chunkAbortCtl)
+    const target = settings.apiKey === IDENTITY_KEY ? identityBearer(input, opts, bearer?.()) : { input, init: opts }
+    return (callFetch.getStore() ?? outbound)(target.input, target.init)
   }
 
   return options
 }
 
-export class InitError extends Schema.TaggedErrorClass<InitError>()("AISDK.InitError", {
-  providerID: ProviderV2.ID,
+const isFetch = (value: unknown): value is typeof globalThis.fetch => typeof value === "function"
+
+// The SDK's fetch is baked into the cached language model, so each call's `fetch` rides along in async context.
+const callFetch = new AsyncLocalStorage<Api.Fetch>()
+
+export class InitError extends Schema.TaggedError<InitError>()("AISDK.InitError", {
+  providerID: Provider.ID,
   cause: Schema.Defect(),
 }) {}
 
-function initError(providerID: ProviderV2.ID) {
+function initError(providerID: Provider.ID) {
   return Effect.catchCause((cause) => Effect.fail(new InitError({ providerID, cause: Cause.squash(cause) })))
 }
 
@@ -141,18 +137,33 @@ export interface Interface {
   }
   readonly runSDK: (event: SDKEvent) => Effect.Effect<SDKEvent>
   readonly runLanguage: (event: LanguageEvent) => Effect.Effect<LanguageEvent>
-  readonly language: (model: ModelV2.Info) => Effect.Effect<LanguageModelV3, InitError>
+  readonly language: (model: RuntimeInfo) => Effect.Effect<LanguageModelV3, InitError>
+  readonly model: (model: RuntimeInfo) => Effect.Effect<LanguageModel, InitError>
 }
 
-export class Service extends Context.Service<Service, Interface>()("@opencode/v2/AISDK") {}
+export class Service extends Context.Service<Service, Interface>()("@opencode/AISDK") {}
 
 export const locationLayer = Layer.effect(
   Service,
   Effect.gen(function* () {
+    const outbound = yield* FetchHttpClient.Fetch
     let sdkHooks: ((event: SDKEvent) => Effect.Effect<void> | void)[] = []
     let languageHooks: ((event: LanguageEvent) => Effect.Effect<void> | void)[] = []
     const languages = new Map<string, LanguageModelV3>()
+    // The current identity bearer token of each cached model that sends one.
+    const bearers = new Map<string, string>()
     const sdks = new Map<string, SDK>()
+    const functionIDs = new WeakMap<object, number>()
+    let nextFunctionID = 0
+    const cacheKey = (input: unknown) =>
+      JSON.stringify(input, (_key, value: unknown) => {
+        if (typeof value !== "function") return value
+        const existing = functionIDs.get(value)
+        if (existing !== undefined) return `function:${existing}`
+        const id = nextFunctionID++
+        functionIDs.set(value, id)
+        return `function:${id}`
+      }) ?? ""
 
     const register = <Event>(
       hooks: () => ((event: Event) => Effect.Effect<void> | void)[],
@@ -195,25 +206,53 @@ export const locationLayer = Layer.effect(
       },
       runSDK: (event) => run(sdkHooks, event),
       runLanguage: (event) => run(languageHooks, event),
-      language: Effect.fn("AISDK.language")(function* (model) {
-        const key = `${model.providerID}/${model.id}/${model.request.variant ?? "default"}`
+      language: Effect.fn("AISDK.language")(function* (requested) {
+        // An identity's token renews often. One model serves all of them, and its transport sends the latest.
+        const authorization =
+          requested.settings?.apiKey === IDENTITY_KEY
+            ? Object.entries(requested.headers ?? {}).find(([name]) => name.toLowerCase() === "authorization")
+            : undefined
+        const model = authorization
+          ? {
+              ...requested,
+              headers: Object.fromEntries(
+                Object.entries(requested.headers ?? {}).filter((entry) => entry !== authorization),
+              ),
+            }
+          : requested
+        const key = cacheKey({
+          providerID: model.providerID,
+          canonical: model.canonical,
+          id: model.id,
+          modelID: model.modelID,
+          package: model.package,
+          settings: model.settings,
+          headers: model.headers,
+          body: model.body,
+          limit: model.limit,
+        })
+        if (authorization) bearers.set(key, authorization[1])
         const existing = languages.get(key)
         if (existing) return existing
-        if (model.api.type !== "aisdk")
+        if (!Provider.isAISDK(model.package))
           return yield* new InitError({
             providerID: model.providerID,
-            cause: new Error(`Unsupported api ${model.api.type}`),
+            cause: new Error(`Unsupported package ${model.package}`),
           })
 
-        const options = prepareOptions(model, model.api.package)
-        const sdkKey = JSON.stringify({
+        const packageName = Provider.packageName(model.package)
+        const options = prepareOptions(model, packageName, outbound, () => bearers.get(key))
+        const sdkKey = cacheKey({
           providerID: model.providerID,
-          api: model.api,
-          options,
+          canonical: model.canonical,
+          package: packageName,
+          settings: model.settings,
+          headers: model.headers,
+          body: model.body,
         })
         const sdk =
           sdks.get(sdkKey) ??
-          (yield* service.runSDK({ model, package: model.api.package, options }).pipe(initError(model.providerID))).sdk
+          (yield* service.runSDK({ model, package: packageName, options }).pipe(initError(model.providerID))).sdk
         if (!sdk)
           return yield* new InitError({
             providerID: model.providerID,
@@ -221,15 +260,549 @@ export const locationLayer = Layer.effect(
           })
         sdks.set(sdkKey, sdk)
         const result = yield* service.runLanguage({ model, sdk, options }).pipe(initError(model.providerID))
-        const language = yield* Effect.sync(() => result.language ?? sdk.languageModel(model.api.id)).pipe(
+        const language = yield* Effect.sync(() => result.language ?? sdk.languageModel(model.modelID ?? model.id)).pipe(
           initError(model.providerID),
         )
         languages.set(key, language)
         return language
+      }),
+      model: Effect.fn("AISDK.model")(function* (model) {
+        return modelFromLanguage(model, yield* service.language(model))
       }),
     })
     return service
   }),
 )
 
-export const node = makeLocationNode({ service: Service, layer: locationLayer, deps: [] })
+function modelFromLanguage(info: RuntimeInfo, language: LanguageModelV3) {
+  const packageName = Provider.packageName(info.package!)
+  const projected = mapBodyToProviderOptions(info, packageName)
+  const providerID = info.canonical ?? info.providerID
+  const optionKey = providerOptionKey(packageName, providerID)
+  const modelID = info.modelID ?? info.id
+  const settings = info.settings ?? {}
+  const timeouts = Provider.timeouts(settings, info.family)
+  const tls = Provider.tls(settings)
+  const api = Api.make({
+    name: "ai-sdk",
+    kind: "language",
+    async *stream(request, context) {
+      const options = await Promise.try(() => callOptions(request, packageName, modelID, optionKey)).catch(invalid)
+      const result = await Promise.try(() => callFetch.run(context.fetch, () => language.doStream(options))).catch(
+        failure,
+      )
+      const state: StreamState = { toolNames: {}, open: {} }
+      for await (const part of result.stream) yield* streamPartEvents(state, part)
+    },
+  }).with({
+    baseURL: "https://ai-sdk.local",
+    metadataKey: optionKey,
+    options: {
+      http: {
+        headers: info.headers,
+        body: projected.body === undefined ? undefined : { ...projected.body },
+        timeout: { total: timeouts.timeout, headers: timeouts.headerTimeout, chunk: timeouts.chunkTimeout },
+        tls,
+      },
+      native: projected.settings,
+    },
+  })
+  return AISDKProvider.make(providerID, api).model(modelID, {
+    compatibility: info.compatibility,
+    capabilities:
+      info.capabilities.temperature === undefined ? undefined : { temperature: info.capabilities.temperature },
+  })
+}
+
+function invalid(cause: unknown): never {
+  if (cause instanceof AIError) throw cause
+  throw new AIError({ reason: new AIError.InvalidRequest({ message: "Invalid AI SDK request", cause }) })
+}
+
+/**
+ * The provider's own `fetch` from its settings, for each request to send through. A client certificate is presented by
+ * the client's own HTTP, so it wins. Bun's own timeout would end a long response before the request's timeouts do.
+ */
+export function requestFetch(settings: Provider.Settings): typeof globalThis.fetch | undefined {
+  const custom = settings.fetch
+  if (Provider.tls(settings) !== undefined || !isFetch(custom)) return undefined
+  return Object.assign(
+    (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) => custom(input, { ...init, timeout: false }),
+    { preconnect: custom.preconnect },
+  )
+}
+
+// The AI SDK reports a failed response as an `APICallError`; the package classifies the response it describes. A
+// successful response the SDK couldn't process isn't a failed one, so it fails by the SDK's message.
+function failure(error: unknown): never {
+  if (!APICallError.isInstance(error) || error.statusCode === undefined) throw error
+  if (error.statusCode < 400)
+    throw new AIError({
+      reason: new AIError.Provider({
+        message: error.message,
+        problem: "unknown",
+        body: error.responseBody,
+        http: new HttpContext({
+          url: error.url,
+          status: error.statusCode,
+          headers: Object.fromEntries(
+            Object.entries(error.responseHeaders ?? {}).map(([name, value]) => [name.toLowerCase(), value]),
+          ),
+        }),
+        cause: error,
+      }),
+    })
+  throw Object.defineProperty(
+    new Response(error.responseBody ?? (error.data === undefined ? null : JSON.stringify(error.data)), {
+      status: error.statusCode,
+      headers: error.responseHeaders,
+    }),
+    "url",
+    { value: error.url },
+  )
+}
+
+function gatewayProviderOptions(modelID: ID, settings: Readonly<Record<string, JSONValue>>) {
+  const gateway = isRecord(settings.gateway) ? { ...settings.gateway } : undefined
+  const model = Object.fromEntries(Object.entries(settings).filter(([key]) => key !== "gateway"))
+  if (Object.keys(model).length === 0) return gateway === undefined ? undefined : { gateway }
+
+  const separator = modelID.indexOf("/")
+  const prefix = separator > 0 ? modelID.slice(0, separator) : undefined
+  if (prefix)
+    return { ...(gateway === undefined ? {} : { gateway }), [prefix === "amazon" ? "bedrock" : prefix]: model }
+  if (gateway !== undefined) return { gateway: { ...gateway, ...model } }
+  return { gateway: model }
+}
+
+function providerOptionKey(packageName: string | undefined, providerID: Provider.ID) {
+  if (packageName === "@ai-sdk/google") return "google"
+  if (packageName === "@ai-sdk/google-vertex") return "vertex"
+  if (packageName === "@ai-sdk/google-vertex/anthropic") return "anthropic"
+  if (packageName === "@ai-sdk/amazon-bedrock") return "bedrock"
+  if (packageName === "@ai-sdk/amazon-bedrock/mantle") return "openai"
+  if (packageName === "@ai-sdk/azure") return "azure"
+  if (packageName !== undefined && AISDKNative.SAP_AI_CORE_PACKAGES.includes(packageName)) return "sap-ai"
+  if (packageName === "@ai-sdk/openai-compatible") return providerID.split(".")[0]
+  if (packageName === "@openrouter/ai-sdk-provider") return "openrouter"
+  if (packageName === "ai-gateway-provider") return "openaiCompatible"
+  if (packageName?.startsWith("@ai-sdk/")) return packageName.slice("@ai-sdk/".length)
+  return providerID
+}
+
+function requestSettings(settings: Provider.Settings | undefined) {
+  if (settings === undefined) return undefined
+  // These configure the SDK provider when it is created, not each request.
+  const result = Struct.omit(Provider.nativeSettings(settings), [
+    "accessToken",
+    "apiKey",
+    "authToken",
+    "baseURL",
+    "fetch",
+  ])
+  return Object.keys(result).length === 0 ? undefined : result
+}
+
+function mapBodyToProviderOptions(model: RuntimeInfo, packageName: string) {
+  const settings = requestSettings(model.settings)
+  const pro = Schema.is(Schema.Struct({ mode: Schema.Literal("pro") }))(model.body?.reasoning)
+  const forceReasoning =
+    ["@ai-sdk/openai", "@ai-sdk/azure", "@ai-sdk/amazon-bedrock/mantle"].includes(packageName) &&
+    (pro || settings?.reasoningEffort !== undefined || settings?.reasoningSummary !== undefined)
+  const normalized = forceReasoning ? Provider.mergeOverlay(settings, { forceReasoning: true }) : settings
+  if (!pro) return { settings: normalized, body: model.body }
+  const body = { ...model.body }
+  delete body.reasoning
+  return {
+    settings: Provider.mergeOverlay(normalized, { reasoningMode: "pro" }),
+    body: Object.keys(body).length === 0 ? undefined : body,
+  }
+}
+
+function callOptions(
+  request: LLMRequest,
+  packageName: string | undefined,
+  modelID: ID,
+  optionKey: string,
+): LanguageModelV3CallOptions {
+  return {
+    prompt: prompt(request),
+    maxOutputTokens: request.maxTokens,
+    temperature: request.temperature,
+    stopSequences: request.stop === undefined ? undefined : [...request.stop],
+    topP: request.topP,
+    topK: request.topK,
+    presencePenalty: request.presencePenalty,
+    frequencyPenalty: request.frequencyPenalty,
+    seed: request.seed,
+    tools: request.tools.flatMap((entry) => (entry.type === "tool" ? [tool(entry)] : [])),
+    toolChoice: toolChoice(request.toolChoice),
+    headers: request.http?.headers,
+    providerOptions: requestProviderOptions(request.native, packageName, modelID, optionKey),
+  }
+}
+
+function prompt(request: LLMRequest): LanguageModelV3Prompt {
+  const system = request.system
+    .map((part) => part.text)
+    .filter(Boolean)
+    .join("\n\n")
+  const pending: UserContent = []
+  const messages = request.messages.flatMap((input, index) => {
+    if (input.role !== "tool") return message(input)
+    const lowered = toolMessage(input)
+    pending.push(...lowered.media)
+    if (request.messages[index + 1]?.role === "tool" || pending.length === 0) return lowered.messages
+    const media = [...pending]
+    pending.length = 0
+    return [
+      ...lowered.messages,
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "Attached media from tool result:" }, ...media],
+      },
+    ]
+  })
+  if (!system.length) return messages
+  return [{ role: "system", content: system }, ...messages]
+}
+
+function message(input: Exclude<LLMRequest["messages"][number], ToolMessage>): LanguageModelV3Message[] {
+  switch (input.role) {
+    case "system":
+      // The adapter hands chronological system updates over as `<system-update>` user text.
+      return []
+    case "user":
+      return [{ role: "user", content: input.content.flatMap(userPart) }]
+    case "assistant":
+      return [{ role: "assistant", content: input.content.flatMap(assistantPart) }]
+  }
+}
+
+function toolMessage(input: ToolMessage) {
+  const media: UserContent = []
+  const content = input.content.flatMap((part) => {
+    if (part.type !== "tool-result" || part.result.type !== "content") return toolResultPart(part)
+    const value = part.result.value.filter((item) => {
+      if (item.type !== "file") return true
+      if (!/^(image|audio|video)\//.test(item.mime) && item.mime !== "application/pdf") return true
+      media.push({
+        type: "file",
+        mediaType: item.mime,
+        data: fileData(Media.fromToolFile(item)),
+        filename: item.name,
+      })
+      return false
+    })
+    return toolResultPart({
+      ...part,
+      result:
+        value.length === 0
+          ? { type: "text", value: "Media attached in the following user message." }
+          : { ...part.result, value },
+    })
+  })
+  return {
+    messages: content.length ? ([{ role: "tool", content }] satisfies LanguageModelV3Message[]) : [],
+    media,
+  }
+}
+
+function userPart(part: ContentPart): UserContent {
+  if (part.type === "text") return [{ type: "text", text: part.text }]
+  if (part.type === "media")
+    return [{ type: "file", mediaType: part.media.mediaType, data: fileData(part.media), filename: part.filename }]
+  return []
+}
+
+function assistantPart(part: ContentPart): AssistantContent {
+  switch (part.type) {
+    case "compaction":
+      throw new AIError({
+        reason: new AIError.Unsupported({
+          operation: "compaction-replay",
+          provider: part.provider,
+          message: "AI SDK routes cannot replay native provider compaction state",
+        }),
+      })
+    case "text":
+      return [{ type: "text", text: part.text, providerOptions: metadataProviderOptions(part.native) }]
+    case "media":
+      return [{ type: "file", mediaType: part.media.mediaType, data: fileData(part.media), filename: part.filename }]
+    case "reasoning":
+      return [{ type: "reasoning", text: part.text, providerOptions: metadataProviderOptions(part.native) }]
+    case "tool-call":
+      return [
+        {
+          type: "tool-call",
+          toolCallId: part.id,
+          toolName: part.name,
+          input: part.input,
+          providerExecuted: part.providerExecuted,
+          providerOptions: metadataProviderOptions(part.native),
+        },
+      ]
+    case "tool-result":
+      return toolResultPart(part)
+    case "effort":
+      throw new AIError({
+        reason: new AIError.InvalidRequest({
+          message:
+            "AI SDK assistant messages only support text, media, reasoning, tool-call, and tool-result content for now",
+        }),
+      })
+  }
+}
+
+function fileData(media: Media.Asset) {
+  const source = media.source
+  if (source.type === "bytes" || source.type === "base64") return source.data
+  if (source.type === "url") return new URL(source.url)
+  throw new AIError({
+    reason: new AIError.Unsupported({
+      operation: "media-ref",
+      provider: source.provider,
+      message: "AI SDK routes cannot forward provider media references",
+    }),
+  })
+}
+
+function toolResultPart(part: ContentPart): ToolResultContent[] {
+  if (part.type !== "tool-result") return []
+  return [
+    {
+      type: "tool-result",
+      toolCallId: part.id,
+      toolName: part.name,
+      output: toolOutput(part.result),
+      providerOptions: metadataProviderOptions(part.native),
+    },
+  ]
+}
+
+function toolOutput(result: ToolResultValue) {
+  switch (result.type) {
+    case "text":
+    case "error":
+      return { type: "text" as const, value: stringify(result.value) }
+    case "content":
+      return {
+        type: "content" as const,
+        value: result.value.map((item) => {
+          if (item.type === "text") return { type: "text" as const, text: item.text }
+          const data = /^data:[^;,]+(?:;[^,]*)*;base64,(.*)$/s.exec(item.uri)?.[1]
+          const image = item.mime.toLowerCase().startsWith("image/")
+          if (data !== undefined)
+            return image
+              ? { type: "image-data" as const, data, mediaType: item.mime }
+              : { type: "file-data" as const, data, mediaType: item.mime, filename: item.name }
+          return image ? { type: "image-url" as const, url: item.uri } : { type: "file-url" as const, url: item.uri }
+        }),
+      }
+    case "json":
+      return { type: "json" as const, value: jsonValue(result.value) }
+  }
+}
+
+function tool(input: ToolDefinition): LanguageModelV3FunctionTool {
+  return {
+    type: "function",
+    name: input.name,
+    description: input.description,
+    inputSchema: input.inputSchema as JSONSchema7,
+  }
+}
+
+function toolChoice(input: LLMRequest["toolChoice"]): LanguageModelV3ToolChoice | undefined {
+  if (!input) return undefined
+  if (input.type === "tool") return { type: "tool", toolName: input.name }
+  return { type: input.type }
+}
+
+function requestProviderOptions(
+  input: LLMRequest["native"],
+  packageName: string | undefined,
+  modelID: ID,
+  optionKey: string,
+): SharedV3ProviderOptions | undefined {
+  if (!input) return undefined
+  const options = jsonObject(input)
+  if (packageName === "@ai-sdk/gateway") return gatewayProviderOptions(modelID, options)
+  if (packageName === "@ai-sdk/azure") return { openai: options, azure: options }
+  return { [optionKey]: options }
+}
+
+function metadataProviderOptions(input: NativeMetadata | undefined): SharedV3ProviderOptions | undefined {
+  if (!input) return undefined
+  return Object.fromEntries(Object.entries(input).map(([key, value]) => [key, jsonObject(value)]))
+}
+
+type Fragment = "text" | "reasoning"
+
+type StreamState = {
+  toolNames: Record<string, string>
+  open: Partial<Record<Fragment, string>>
+}
+
+function streamPartEvents(state: StreamState, event: LanguageModelV3StreamPart): ReadonlyArray<StreamEvent> {
+  switch (event.type) {
+    case "stream-start":
+    case "response-metadata":
+    case "raw":
+    case "file":
+    case "source":
+    case "tool-approval-request":
+      return []
+    case "text-start":
+      return openFragment(state, "text", event.id, nativeMetadata(event.providerMetadata))
+    case "text-delta":
+      return [
+        ...openFragment(state, "text", event.id),
+        StreamEvent.textDelta({
+          id: event.id,
+          text: event.delta,
+          native: nativeMetadata(event.providerMetadata),
+        }),
+      ]
+    case "text-end":
+      return closeFragment(state, "text", event.id, nativeMetadata(event.providerMetadata))
+    case "reasoning-start":
+      return openFragment(state, "reasoning", event.id, nativeMetadata(event.providerMetadata))
+    case "reasoning-delta":
+      return [
+        ...openFragment(state, "reasoning", event.id),
+        StreamEvent.reasoningDelta({
+          id: event.id,
+          text: event.delta,
+          native: nativeMetadata(event.providerMetadata),
+        }),
+      ]
+    case "reasoning-end":
+      return closeFragment(state, "reasoning", event.id, nativeMetadata(event.providerMetadata))
+    case "tool-input-start":
+      state.toolNames[event.id] = event.toolName
+      return [
+        StreamEvent.toolInputStart({
+          id: event.id,
+          name: event.toolName,
+          providerExecuted: event.providerExecuted,
+          native: nativeMetadata(event.providerMetadata),
+        }),
+      ]
+    case "tool-input-delta":
+      return [
+        StreamEvent.toolInputDelta({ id: event.id, name: state.toolNames[event.id] ?? "unknown", text: event.delta }),
+      ]
+    case "tool-input-end":
+      return [
+        StreamEvent.toolInputEnd({
+          id: event.id,
+          name: state.toolNames[event.id] ?? "unknown",
+          native: nativeMetadata(event.providerMetadata),
+        }),
+      ]
+    case "tool-call": {
+      state.toolNames[event.toolCallId] = event.toolName
+      const call = StreamEvent.toolCallText({
+        id: event.toolCallId,
+        name: event.toolName,
+        input: event.input,
+        providerExecuted: event.providerExecuted,
+        native: nativeMetadata(event.providerMetadata),
+      })
+      if (call.type === "tool-call" || !event.providerExecuted) return [call]
+      throw new AIError({
+        reason: new AIError.InvalidOutput({
+          route: "aisdk",
+          message: `Invalid JSON input for aisdk tool call ${event.toolName}`,
+          body: event.input,
+        }),
+      })
+    }
+    case "tool-result":
+      delete state.toolNames[event.toolCallId]
+      return [
+        StreamEvent.toolResult({
+          id: event.toolCallId,
+          name: event.toolName,
+          result: ToolResultValue.make(event.result, event.isError ? "error" : "json"),
+          providerExecuted: true,
+          native: nativeMetadata(event.providerMetadata),
+        }),
+      ]
+    case "finish":
+      return [
+        StreamEvent.finish({
+          reason: finishReason(event.finishReason),
+          raw: event.finishReason.raw,
+          usage: usage(event.usage),
+          native: nativeMetadata(event.providerMetadata),
+        }),
+      ]
+    case "error":
+      return failure(event.error)
+  }
+}
+
+// Session persists one open text and one open reasoning fragment at a time, while AI SDK providers may overlap,
+// repeat, or omit fragment boundaries. Like the native protocol lifecycles, a start or delta for another fragment
+// closes the open one, repeated starts are ignored, and ends for fragments that are not open are dropped.
+function openFragment(state: StreamState, kind: Fragment, id: string, native?: NativeMetadata) {
+  const open = state.open[kind]
+  if (open === id) return []
+  state.open[kind] = id
+  const start = kind === "text" ? StreamEvent.textStart({ id, native }) : StreamEvent.reasoningStart({ id, native })
+  if (open === undefined) return [start]
+  return [fragmentEnd(kind, open), start]
+}
+
+function closeFragment(state: StreamState, kind: Fragment, id: string, native?: NativeMetadata) {
+  if (state.open[kind] !== id) return []
+  state.open[kind] = undefined
+  return [fragmentEnd(kind, id, native)]
+}
+
+function fragmentEnd(kind: Fragment, id: string, native?: NativeMetadata) {
+  return kind === "text" ? StreamEvent.textEnd({ id, native }) : StreamEvent.reasoningEnd({ id, native })
+}
+
+function usage(input: Extract<LanguageModelV3StreamPart, { type: "finish" }>["usage"]): UsageInput | undefined {
+  const output = {
+    inputTokens: input.inputTokens.total,
+    nonCachedInputTokens: input.inputTokens.noCache,
+    cacheReadInputTokens: input.inputTokens.cacheRead,
+    cacheWriteInputTokens: input.inputTokens.cacheWrite,
+    outputTokens: input.outputTokens.total,
+    reasoningTokens: input.outputTokens.reasoning,
+    totalTokens:
+      input.inputTokens.total === undefined || input.outputTokens.total === undefined
+        ? undefined
+        : input.inputTokens.total + input.outputTokens.total,
+  }
+  return Object.values(output).some((value) => value !== undefined) ? output : undefined
+}
+
+function finishReason(value: LanguageModelV3FinishReason): FinishReason {
+  return value.unified === "other" ? "unknown" : value.unified
+}
+
+function nativeMetadata(value: unknown) {
+  return Schema.is(NativeMetadata)(value) ? value : undefined
+}
+
+function jsonObject(input: Record<string, unknown>) {
+  return Object.fromEntries(Object.entries(input).map(([key, value]) => [key, jsonValue(value)]))
+}
+
+function jsonValue(input: unknown): JSONValue {
+  try {
+    const encoded = JSON.stringify(input)
+    return encoded === undefined
+      ? null
+      : (Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Json))(encoded) as JSONValue)
+  } catch {
+    return stringify(input)
+  }
+}
+
+export const node = makeLocationNode({ service: Service, layer: locationLayer, deps: [httpFetch] })

@@ -21,58 +21,17 @@ export {
   oklchToRgb,
   generateScale,
   generateNeutralScale,
-  generateAlphaScale,
   fitOklch,
   blend,
   mixColors,
   shift,
-  lighten,
-  darken,
   withAlpha,
 } from "./color"
 
-export { resolveThemeVariant, resolveTheme, themeToCss } from "./resolve"
-export { resolveThemeVariantV2, resolveThemeV2, themeV2ToCss, generateV2Primitives } from "./v2/resolve"
-export { applyTheme, loadThemeFromUrl, getActiveTheme, removeTheme, setColorScheme } from "./loader"
-export { ThemeProvider, useTheme, type ColorScheme } from "./context"
+export { resolveThemeVariant, themeToCss } from "./resolve"
 
-export {
-  DEFAULT_THEMES,
-  oc2Theme,
-  amoledTheme,
-  auraTheme,
-  ayuTheme,
-  carbonfoxTheme,
-  catppuccinTheme,
-  catppuccinFrappeTheme,
-  catppuccinMacchiatoTheme,
-  cobalt2Theme,
-  cursorTheme,
-  draculaTheme,
-  everforestTheme,
-  flexokiTheme,
-  githubTheme,
-  gruvboxTheme,
-  kanagawaTheme,
-  lucentOrngTheme,
-  materialTheme,
-  matrixTheme,
-  mercuryTheme,
-  monokaiTheme,
-  nightowlTheme,
-  nordTheme,
-  oneDarkTheme,
-  oneDarkProTheme,
-  opencodeTheme,
-  orngTheme,
-  osakaJadeTheme,
-  palenightTheme,
-  rosepineTheme,
-  shadesOfPurpleTheme,
-  solarizedTheme,
-  synthwave84Theme,
-  tokyonightTheme,
-  vercelTheme,
-  vesperTheme,
-  zenburnTheme,
-} from "./default-themes"
+export { resolveThemeVariantV2, resolveThemeV2, themeV2ToCss, generateV2Primitives } from "./v2/resolve"
+
+export { BUNDLED_THEME_SWATCHES, getBundledThemeSwatch, resolveThemeSwatch, type ThemeSwatchColors } from "./swatch"
+
+export { ThemeProvider, useTheme, type ColorScheme } from "./context"

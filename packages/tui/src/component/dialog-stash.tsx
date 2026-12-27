@@ -1,10 +1,11 @@
 import { useDialog } from "../ui/dialog"
 import { DialogSelect } from "../ui/dialog-select"
 import { createMemo, createSignal } from "solid-js"
+import { useToast } from "../ui/toast"
 import { Locale } from "../util/locale"
+import { Keymap } from "../context/keymap"
 import { useTheme } from "../context/theme"
-import { usePromptStash, type StashEntry } from "./prompt/stash"
-import { useCommandShortcut } from "../keymap"
+import { usePromptStash, type StashEntry } from "../prompt/stash"
 
 function getRelativeTime(timestamp: number): string {
   const now = Date.now()
@@ -28,23 +29,27 @@ function getStashPreview(input: string, maxLength: number = 50): string {
 
 export function DialogStash(props: { onSelect: (entry: StashEntry) => void }) {
   const dialog = useDialog()
+  const toast = useToast()
   const stash = usePromptStash()
-  const { theme } = useTheme()
+  const theme = useTheme().surface("dialog")
+  const shortcuts = Keymap.useShortcuts()
 
-  const [toDelete, setToDelete] = createSignal<number>()
-  const deleteHint = useCommandShortcut("stash.delete")
+  const [toDelete, setToDelete] = createSignal<StashEntry>()
 
   const options = createMemo(() => {
     const entries = stash.list()
     // Show most recent first
     return entries
-      .map((entry, index) => {
-        const isDeleting = toDelete() === index
-        const lineCount = (entry.input.match(/\n/g)?.length ?? 0) + 1
+      .map((entry) => {
+        const isDeleting = toDelete() === entry
+        const lineCount = (entry.prompt.text.match(/\n/g)?.length ?? 0) + 1
         return {
-          title: isDeleting ? `Press ${deleteHint()} again to confirm` : getStashPreview(entry.input),
-          bg: isDeleting ? theme.error : undefined,
-          value: index,
+          title: isDeleting
+            ? `Press ${shortcuts.get("stash.delete")} again to confirm`
+            : getStashPreview(entry.prompt.text),
+          bg: isDeleting ? theme.background.action.destructive.focused : undefined,
+          fg: isDeleting ? theme.text.action.destructive.focused : undefined,
+          value: entry,
           description: getRelativeTime(entry.timestamp),
           footer: lineCount > 1 ? `~${lineCount} lines` : undefined,
         }
@@ -59,13 +64,9 @@ export function DialogStash(props: { onSelect: (entry: StashEntry) => void }) {
       onMove={() => {
         setToDelete(undefined)
       }}
-      onSelect={(option) => {
-        const entries = stash.list()
-        const entry = entries[option.value]
-        if (entry) {
-          stash.remove(option.value)
-          props.onSelect(entry)
-        }
+      onSelect={async (option) => {
+        const entry = await stash.remove(option.value).catch(toast.error)
+        if (entry) props.onSelect(entry)
         dialog.clear()
       }}
       actions={[
@@ -74,7 +75,7 @@ export function DialogStash(props: { onSelect: (entry: StashEntry) => void }) {
           title: "delete",
           onTrigger: (option) => {
             if (toDelete() === option.value) {
-              stash.remove(option.value)
+              void stash.remove(option.value).catch(toast.error)
               setToDelete(undefined)
               return
             }

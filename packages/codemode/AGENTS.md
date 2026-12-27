@@ -1,23 +1,5 @@
-# @opencode-ai/codemode
+# @opencode/codemode
 
-- This local package owns confined execution over explicit schema-described tools. Applications own authorization, persistence, external authority, and tool-specific delivery semantics.
-- Do not add a speculative generic permission or approval policy. A host omits tools it does not expose and enforces domain authorization inside each provided tool.
-- Keep Code Mode unaware of host session, channel, and conversation models. The hosting application supplies trusted execution scope around it.
-- Tool schemas are the model-facing Interface. Keep arguments minimal and natural to the operation; never add unrelated IDs as ambient capability tokens.
-
-## OpenAPI
-
-- Generate an operation only when its transport semantics are supported; otherwise return a precise `skipped` reason.
-- Never guess parameter serialization or malformed security semantics. Unsupported serialization is skipped and malformed security fails closed.
-- Render unresolved schema constructs as `unknown`, never as invented TypeScript names.
-- Keep network reads bounded and map expected encoding, transport, and decoding failures to model-safe `ToolError` values.
-- Test supported behavior directly; do not reproduce adapter algorithms in tests.
-
-## Future Design Notes
-
-- If a captured user-visible output channel returns (an earlier `output.text`/`output.file`/`output.image` API was removed from v1), keep `output` as its name, distinct from the program return value: `return` stays the structured result for the model, while `output.*` describes artifacts the host may render into a conversation or UI after execution. Keep this host-neutral and let applications decide how captured output is delivered. In v1, hosts collect media host-side (outside the sandbox) instead.
-- Improve the sandbox failure taxonomy. Distinguish parse/compile mistakes, unsupported syntax, user-thrown errors, invalid returned data, tool refusal, tool internal failure, timeout, and genuine runtime defects so agents can recover accurately instead of treating everything as a generic execution failure.
-- Preserve the public/private error split. Tool authors should be able to return a safe model-visible message while retaining a private cause for host diagnostics. Unknown host failures must remain sanitized by default.
-- Think deliberately about richer binary boundaries before allowing `Blob`, `File`, `ArrayBuffer`, streams, or typed arrays beyond today's JSON-like values. If CodeMode supports binary tool args/results, use explicit tagged data shapes and clear size limits rather than relying on ambient runtime serialization.
-- Keep host capabilities explicit. Globals such as `fetch`, `crypto`, filesystem handles, extra modules, or network clients should be opt-in runtime capabilities with obvious policy defaults, not ambient authority. Default to unavailable unless a host deliberately provides the capability.
-- If `fetch` is added, model it as a host-provided outbound capability with policy controls: allowed origins, methods, headers, response size, timeout, and whether response bodies may be returned, emitted, or only summarized through a tool.
+- The language (compiler, VM, runtime, stdlib, snapshots, Effect driver) is the `psychoscript` package (https://github.com/anomalyco/psychoscript). Language changes go there, get published, and are then bumped here. `src/codemode/` is Code Mode, built on it (tools, schemas, catalog, `search`, `scanTools`, OpenAPI, hooks, `maxToolCalls`): it gives programs its functions through `Host` and `Runtime.make`, and imports only `psychoscript`'s package entry (`test/language-boundary.test.ts`).
+- Host APIs meant for long-running scripts must survive `program.suspend()` / `Runtime.resume()`: keep iteration or progress state as plain JSON cursors or handle IDs in VM state (for example `notes({ after: cursor })`) rather than open host async iterators or stateful host closures, which cannot be snapshotted and become `LostNative` after resume. Only add non-durable host streams when callers explicitly accept breaking across suspend (like `StreamingResponse.body`).
+- Any change to a durable call's saved data (such as `agent()`'s `AgentData` or a durable tool's start data) must bump `RUN_STATE_FORMAT` in `packages/core/src/codemode/tool.ts`.
