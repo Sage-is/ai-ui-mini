@@ -21,6 +21,8 @@ it on Windows yet.
   `start` is a `cmd.exe` builtin and could never be spawned as a program.
 - **Sidecar password.** From the OS CSPRNG on every platform. The old code read
   `/dev/urandom`, ignored the failure, and on Windows produced 32 zeros.
+- **Shutdown.** The engine runs in a Job Object, so it and anything it started
+  end with the window, even after a crash.
 - **Window geometry.** Size, position and maximised state persist between runs,
   per product, in the app config directory.
 
@@ -30,7 +32,6 @@ All line numbers are in `packages/studio/src-tauri/src/lib.rs`.
 
 | Line | Gap | Effect on Windows |
 |------|-----|-------------------|
-| 337 | `reap()` shells out to `pkill` under `#[cfg(unix)]` | Closing the window leaks the engine process. It holds its port until the user logs out. A Job Object is the Windows equivalent. |
 | 551 | `reclaim_shared_store()` probes with `/usr/sbin/lsof` and folds failure into `false` | A live database reads as free to move. The probe should fail closed. Only reached when an older workspace is adopted. |
 | 539 | `session_count()` runs `/usr/bin/sqlite3` | Returns `None`, so the adoption prompt cannot say how many sessions it found. Degrades safely. |
 | 510 | The seeded `auth.json` gets `0600` under `#[cfg(unix)]` | Credentials inherit directory permissions. Needs an ACL. |

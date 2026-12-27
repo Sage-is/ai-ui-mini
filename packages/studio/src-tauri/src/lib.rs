@@ -364,6 +364,45 @@ fn reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+// Windows has no pkill, and child.kill() stops only the engine itself, never the
+// shells and terminals it started. A Job Object does both, and it needs no code
+// to run at exit: we hold the only handle, so when this process ends for any
+// reason, a crash included, Windows closes the job and everything in it.
+#[cfg(windows)]
+fn tie_to_our_lifetime(child: &Child) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    // SAFETY: every pointer is to a live local or null where the API allows it,
+    // and the child's handle outlives the call.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) != 0
+            && AssignProcessToJobObject(job, child.as_raw_handle() as _) != 0;
+        if !ok {
+            let e = std::io::Error::last_os_error();
+            CloseHandle(job);
+            return Err(e);
+        }
+        // The handle is left open on purpose. Closing it is what ends the engine.
+    }
+    Ok(())
+}
+
 fn fork_opencode() -> PathBuf {
     if let Ok(p) = std::env::var("DOWNES_FORK") {
         return PathBuf::from(p);
@@ -889,7 +928,13 @@ fn spawn_sidecar(studio: &Path, port: u16, password: &str) -> Option<Child> {
     hide_console(&mut cmd);
 
     match cmd.spawn() {
-        Ok(child) => Some(child),
+        Ok(child) => {
+            #[cfg(windows)]
+            if let Err(e) = tie_to_our_lifetime(&child) {
+                eprintln!("downes: the engine may outlive this window: {e}");
+            }
+            Some(child)
+        }
         Err(e) => {
             // Do not swallow this: a dead sidecar is the difference between a
             // working studio and a blank window.
